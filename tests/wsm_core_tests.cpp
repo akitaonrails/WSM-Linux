@@ -205,6 +205,8 @@ int main() {
         mock_guest.join();
         ::close(srv);
         comp.destroy_window(4242);
+        WSM_CHECK(comp.benchmark_present(0, 240, 10, false).frames == 0);
+        WSM_CHECK(comp.benchmark_present(160, 120, 10, true).frames == 0);
         sleep_ms(50);
         comp.stop();
     }

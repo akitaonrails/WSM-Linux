@@ -393,14 +393,21 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << "Benchmarking Wayland + Vulkan RootlessCompositor on " << comp.gpu_adapter_name() << " (1920x1080, 120 frames)...\n";
-        auto full = comp.benchmark_present(1920, 1080, 120, false);
-        auto dirty = comp.benchmark_present(1920, 1080, 120, true);
-        std::cout << "  Full-frame 1080p : avg=" << full.avg_us << " us, p50=" << full.p50_us
-                  << " us, p99=" << full.p99_us << " us (" << full.fps << " FPS)\n"
-                  << "  Dirty-rect 128x64: avg=" << dirty.avg_us << " us, p50=" << dirty.p50_us
-                  << " us, p99=" << dirty.p99_us << " us (" << dirty.fps << " FPS)\n";
+        constexpr uint32_t samples = 120;
+        auto full = comp.benchmark_present(1920, 1080, samples, false);
+        auto dirty = comp.benchmark_present(1920, 1080, samples, true);
+        auto print_result = [samples](const char* label, const auto& m) {
+            std::cout << label << ": " << m.frames << "/" << samples << " frames presented";
+            if (m.frames > 0) {
+                std::cout << ", avg=" << m.avg_us << " us, p50=" << m.p50_us
+                          << " us, p99=" << m.p99_us << " us (" << m.fps << " FPS)";
+            }
+            std::cout << '\n';
+        };
+        print_result("  Full-frame 1080p ", full);
+        print_result("  Dirty-rect 128x64", dirty);
         comp.stop();
-        return 0;
+        return full.frames == samples && dirty.frames == samples ? 0 : 1;
     }
 
     if (cmd == "compositor-verify") {

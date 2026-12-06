@@ -1663,7 +1663,8 @@ RootlessCompositor::PerfMetrics RootlessCompositor::benchmark_present(uint32_t w
                                                                       uint32_t frame_count,
                                                                       bool dirty_rect_only) {
     PerfMetrics m{};
-    if (!impl_->running.load() || frame_count == 0) return m;
+    if (!impl_->running.load() || frame_count == 0 || width == 0 || height == 0 ||
+        (dirty_rect_only && (width < 192 || height < 128))) return m;
 
     const uint64_t bench_wid = 88888;
     proto::WindowDescriptor desc{};
@@ -1672,25 +1673,30 @@ RootlessCompositor::PerfMetrics RootlessCompositor::benchmark_present(uint32_t w
     desc.style_flags = (1u << 3);
     desc.bounds = {40, 40, static_cast<int32_t>(width), static_cast<int32_t>(height)};
     desc.visible = 1;
-    create_or_update_window(desc, "WSML Wayland + Vulkan Benchmark");
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    if (!create_or_update_window(desc, "WSML Wayland + Vulkan Benchmark")) return m;
 
     std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4u, 0xCC);
     std::vector<double> samples_us;
     samples_us.reserve(frame_count);
 
-    present_bgra_frame(bench_wid, width, height, width * 4u, pixels.data());
+    // The Wayland window is configured asynchronously. Warm it up outside the measured interval.
+    const auto warmup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!present_bgra_frame(bench_wid, width, height, width * 4u, pixels.data())) {
+        if (std::chrono::steady_clock::now() >= warmup_deadline) {
+            destroy_window(bench_wid);
+            return m;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
 
     auto t_start = std::chrono::steady_clock::now();
     for (uint32_t i = 0; i < frame_count; ++i) {
         auto t0 = std::chrono::steady_clock::now();
-        if (dirty_rect_only) {
-            present_bgra_frame(bench_wid, width, height, width * 4u, pixels.data(), 64, 64, 128, 64);
-        } else {
-            present_bgra_frame(bench_wid, width, height, width * 4u, pixels.data());
-        }
+        const bool presented = dirty_rect_only
+            ? present_bgra_frame(bench_wid, width, height, width * 4u, pixels.data(), 64, 64, 128, 64)
+            : present_bgra_frame(bench_wid, width, height, width * 4u, pixels.data());
         auto t1 = std::chrono::steady_clock::now();
-        samples_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        if (presented) samples_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
     }
     auto t_end = std::chrono::steady_clock::now();
 
