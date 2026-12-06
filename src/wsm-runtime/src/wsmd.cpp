@@ -1191,6 +1191,7 @@ int main() {
             auto p = provisioner.plan();
             std::ostringstream o;
             o << "{\"reuse_installer\":" << (p.reuse_installer ? "true" : "false")
+              << ",\"resume_installer\":" << (p.resume_installer ? "true" : "false")
               << ",\"kvm_ready\":" << (p.kvm_ready ? "true" : "false")
               << ",\"whpx_ready\":" << (p.kvm_ready ? "true" : "false")
               << ",\"macos_name\":\"" << json_escape_str(p.macos_name) << "\""

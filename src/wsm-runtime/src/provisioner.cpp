@@ -30,6 +30,11 @@ namespace fs = std::filesystem;
 namespace wsm::runtime {
 namespace {
 
+constexpr uint64_t kInstallerBudget = 19700000000ull;
+constexpr uint64_t kInstallBudget = 40000000000ull;
+constexpr uint64_t kResumeBudget = kInstallerBudget + 2000000000ull;
+constexpr const char* kPendingSpaceCheck = "/runtime/config/install-space-pending";
+
 // Setup runs on its own worker thread. Provisioner::cancel() raises the flag that worker points
 // t_cancel at; every wait inside setup goes through sleep_ms(), which then unwinds the worker by
 // throwing SetupCancelled. Other threads (HTTP handlers calling plan() or repair_first_boot())
@@ -230,6 +235,10 @@ ProvPlan Provisioner::plan() const {
     fs::path inst = fs::path(root_) / "runtime" / "reims-ctl" / "installers";
     for (auto& e : fs::directory_iterator(inst, ec)) {
         auto n = e.path().filename().string();
+        if (n.starts_with("macOS-Tahoe-") && n.ends_with("-offline-installer.img.part")) {
+            std::error_code entry_error;
+            if (fs::is_regular_file(e.symlink_status(entry_error))) p.resume_installer = true;
+        }
         if (n.find("-offline-installer.img") != std::string::npos && n.find(".part") == std::string::npos &&
             e.file_size(ec) > 10ull * 1000 * 1000 * 1000) {
             p.reuse_installer = true;
@@ -244,8 +253,11 @@ ProvPlan Provisioner::plan() const {
             }
         }
     }
-    p.download_bytes = p.reuse_installer ? 0 : 19700000000ull;
-    p.disk_needed_bytes = (p.reuse_installer ? 0 : 19700000000ull) + 40000000000ull;
+    p.resume_installer = p.resume_installer && !p.reuse_installer;
+    p.download_bytes = p.reuse_installer ? 0 : kInstallerBudget;
+    // The .part has its final logical length even before its payload is downloaded.
+    // Budget the full download plus headroom until reims has completed the image.
+    p.disk_needed_bytes = p.resume_installer ? kResumeBudget : p.download_bytes + kInstallBudget;
     p.drive = root_;
 
     fs::path check_dir = root_;
@@ -427,12 +439,39 @@ bool Provisioner::open_recovery_terminal() {
 }
 
 bool Provisioner::step_create_runtime() {
+    const std::string pending_space_check = root_ + kPendingSpaceCheck;
+    auto check_install_space = [&] {
+        if (!fs::exists(pending_space_check)) return true;
+        std::error_code ec;
+        const auto free = fs::space(root_, ec).available;
+        if (ec || free < kInstallBudget) {
+            fail("The macOS installer is saved. Free space until 40 GB is available, then try again.");
+            return false;
+        }
+        if (!fs::remove(pending_space_check, ec) && ec) {
+            fail("Could not save macOS setup progress.");
+            return false;
+        }
+        return true;
+    };
     if (fs::exists(vm_dir_ + "/vm.toml")) {
+        if (!check_install_space()) return false;
         log("reusing existing runtime definition");
         reims("set wsm-default --env REIMS_VGPU_WINDOW=0");
         return true;
     }
     auto p = plan();
+    if (p.resume_installer) {
+        if (p.free_bytes < p.disk_needed_bytes) {
+            fail("Free space until 21.7 GB is available, then try again to resume the macOS download.");
+            return false;
+        }
+        // Persist the second check so Try again and service restarts cannot skip it.
+        if (!(std::ofstream(pending_space_check) << "check space before installing macOS\n")) {
+            fail("Could not save macOS setup progress.");
+            return false;
+        }
+    }
     set(p.reuse_installer ? ProvState::CreatingRuntime : ProvState::Downloading, 2,
         p.reuse_installer ? "Preparing macOS" : "Downloading macOS from Apple",
         p.reuse_installer ? "Using the installer already on this PC" : "About 19.7 GB");
@@ -449,7 +488,7 @@ bool Provisioner::step_create_runtime() {
     }
     // Keep reims-graphics-pci 100% headless on Linux Vulkan even during Recovery setup
     reims("set wsm-default --env REIMS_VGPU_WINDOW=0");
-    return true;
+    return check_install_space();
 }
 
 bool Provisioner::step_boot_recovery() {

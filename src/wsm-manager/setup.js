@@ -93,21 +93,25 @@ const VIEWS = {
     S.env = S.env || await api("/api/setup/plan");
     const e = S.env || {};
     const reuse = e.reuse_installer;
-    const lowSpace = !!(e.free_bytes && e.free_bytes < (e.disk_needed_bytes || 40e9));
+    const resume = e.resume_installer;
+    const lowSpace = typeof e.free_bytes === "number" && e.free_bytes < (e.disk_needed_bytes || 40e9);
+    const action = resume ? "Resume download" : "Install";
     const kvmUnavailable = e.kvm_ready === false || e.whpx_ready === false;
     pane.innerHTML = `
       <h2>Ready when you are</h2>
       <p class="lede">${reuse
         ? "Everything needed is already cached on this machine, so nothing will be downloaded."
-        : "The runtime is downloaded directly from Apple."}</p>
+        : resume
+          ? "WSML found an unfinished download and will reuse it if it matches the selected macOS release. WSML checks the space for the virtual disk after downloading."
+          : "The runtime is downloaded directly from Apple."}</p>
       <dl class="facts">
         <div class="fact"><dt>Runtime</dt><dd>${e.macos_name || "macOS Tahoe"}</dd></div>
-        <div class="fact"><dt>Download</dt><dd>${reuse ? "Nothing" : gb(e.download_bytes || 0)}</dd></div>
-        <div class="fact"><dt>Space needed</dt><dd>About ${gb(e.disk_needed_bytes || 40e9)} on ${e.drive || "~/.local/share/wsml"}</dd></div>
-        <div class="fact"><dt>Free space</dt><dd>${e.free_bytes ? gb(e.free_bytes) : "—"}</dd></div>
+        <div class="fact"><dt>Download</dt><dd>${reuse ? "Nothing" : resume ? "Continues if the saved download matches" : gb(e.download_bytes || 0)}</dd></div>
+        <div class="fact"><dt>${resume ? "Space to resume" : "Space needed"}</dt><dd>About ${gb(e.disk_needed_bytes || 40e9)} on ${e.drive || "~/.local/share/wsml"}</dd></div>
+        <div class="fact"><dt>Free space</dt><dd>${typeof e.free_bytes === "number" ? gb(e.free_bytes) : "—"}</dd></div>
       </dl>
       <p class="lede">Takes about ${e.minutes || 35} minutes. Keep using your machine meanwhile; keep it plugged in and awake.</p>
-      <p class="fine">By selecting Install you agree to Apple's
+      <p class="fine">By selecting ${action} you agree to Apple's
         <a href="https://www.apple.com/legal/sla/" target="_blank" rel="noopener">macOS Software License Agreement</a>.
         WSML downloads macOS directly from Apple and never redistributes it.</p>`;
     if (kvmUnavailable) {
@@ -115,8 +119,8 @@ const VIEWS = {
       warning.textContent = "Linux KVM (/dev/kvm) or /dev/udmabuf is not accessible. Ensure AMD-V / Intel VT-x is enabled in BIOS/UEFI and your user belongs to the 'kvm' group (run `wsml doctor` for details).";
       pane.appendChild(warning);
     }
-    foot(["Install", () => { S.accepted = true; startInstall(); }, true, lowSpace || kvmUnavailable],
-         ...(kvmUnavailable ? [["Check again", async () => { S.env = null; await go("review"); }]] : []),
+    foot([action, () => { S.accepted = true; startInstall(); }, true, lowSpace || kvmUnavailable],
+         ...(lowSpace || kvmUnavailable ? [["Check again", async () => { S.env = null; await go("review"); }]] : []),
          ["Back", () => go("runtime")]);
   },
 
