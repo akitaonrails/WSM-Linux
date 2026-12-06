@@ -77,6 +77,13 @@
           </div>
           <div class="row">
             <div>
+              <div class="row-title">Shut down macOS</div>
+              <div class="row-sub" id="rt-stop-note" aria-live="polite">Closes Mac apps and releases the runtime’s memory.</div>
+            </div>
+            <button type="button" class="btn" id="rt-stop" disabled>Shut down macOS</button>
+          </div>
+          <div class="row">
+            <div>
               <div class="row-title">Mode</div>
               <div class="row-sub">Full compatibility runs every macOS framework. Lightweight is coming later.</div>
             </div>
@@ -181,6 +188,17 @@
       <p class="about"><img src="/ui/wsm.png" alt="" /><span id="about">WSML 0.3.1 · Linux &amp; Hyprland</span></p>
     </div>
   </aside>
+
+  <dialog class="runtime-dialog" id="rt-stop-confirm" aria-labelledby="rt-stop-title" aria-describedby="rt-stop-description">
+    <form method="dialog">
+      <h2 id="rt-stop-title">Shut down macOS?</h2>
+      <p id="rt-stop-description">Save your work in open Mac apps. If macOS does not shut down in time, WSML will power off the runtime.</p>
+      <div class="runtime-dialog-actions">
+        <button class="btn" value="cancel" autofocus>Cancel</button>
+        <button class="btn danger" value="shutdown">Shut down macOS</button>
+      </div>
+    </form>
+  </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 

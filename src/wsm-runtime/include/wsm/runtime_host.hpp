@@ -22,7 +22,7 @@ public:
     bool ensure_running(std::string& err, uint64_t* took_ms = nullptr);
     bool pause(std::string& err);
     bool resume(std::string& err);
-    bool shutdown(std::string& err);
+    bool shutdown(std::string& err, uint32_t expected_pid = 0);
     // Stops QEMU without waiting on the guest (used before deleting the runtime): reims-ctl stop
     // --force, then QMP quit, then SIGKILL of the verified qemu process. True once QEMU is gone.
     bool force_stop(std::string& err);

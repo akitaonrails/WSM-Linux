@@ -6,6 +6,7 @@ const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 const state = {
   apps: [], runtime: "unknown", setup: null, busy: new Set(), running: new Set(),
+  requestingShutdown: false, shutdownError: "",
   menuFor: null, install: null, lastJobSeen: 0, justInstalled: new Set(), glow: new Map(),
 };
 
@@ -23,9 +24,10 @@ const RUNTIME_COPY = {
   waiting_for_guest: { tone: "busy",  text: "Waking up…" },
   booting:           { tone: "busy",  text: "Waking up…" },
   starting:          { tone: "busy",  text: "Waking up…" },
-  stopping:          { tone: "busy",  text: "Going to sleep…" },
+  stopping:          { tone: "busy",  text: "Shutting down macOS…" },
+  shutdown_failed:   { tone: "bad",   text: "macOS shutdown failed." },
   paused:            { tone: "idle",  text: "Resting · apps open in a few seconds" },
-  stopped:           { tone: "idle",  text: "Asleep · opening an app wakes it" },
+  stopped:           { tone: "idle",  text: "Shut down · opening an app starts macOS" },
   crashed:           { tone: "bad",   text: "The runtime stopped unexpectedly.", action: ["Restart", restartRuntime] },
   not_installed:     { tone: "bad",   text: "The macOS runtime isn't installed yet.", action: ["Set up now", () => (location.href = "/setup")] },
 };
@@ -34,6 +36,8 @@ function renderStatus() {
   let s = RUNTIME_COPY[state.runtime] || { tone: "idle", text: "Checking the runtime…" };
   if (state.setup && state.setup.running) s = { tone: "busy", text: `Installing the runtime · ${Math.round(state.setup.percent || 0)}%` };
   if (state.runtime === "ready" && state.running.size) s = { tone: "ready", text: `Ready · ${state.running.size} open` };
+  const stopping = state.requestingShutdown || state.runtime === "stopping";
+  if (stopping) s = RUNTIME_COPY.stopping;
   const pill = $("status");
   pill.dataset.tone = s.tone;
   if ($("status-text").textContent !== s.text) $("status-text").textContent = s.text;
@@ -43,6 +47,11 @@ function renderStatus() {
   $("rt-state").textContent = s.text;
   const awake = ["ready", "waiting_for_guest", "booting", "starting"].includes(state.runtime);
   $("rt-toggle").textContent = awake ? "Sleep" : "Wake";
+  $("rt-toggle").disabled = stopping || state.runtime === "shutdown_failed";
+  const canShutdown = awake || state.runtime === "paused" || state.runtime === "shutdown_failed";
+  $("rt-stop").disabled = stopping || !canShutdown || !!state.setup?.running || !!state.install?.running;
+  const stopNote = state.shutdownError || "Closes Mac apps and releases the runtime’s memory.";
+  if ($("rt-stop-note").textContent !== stopNote) $("rt-stop-note").textContent = stopNote;
 }
 
 // ---------- icons: each tile glows in its icon's own colour ----------
@@ -184,6 +193,7 @@ function renderApps() {
 }
 
 async function openApp(app) {
+  if (state.requestingShutdown || state.runtime === "stopping" || state.runtime === "shutdown_failed") return;
   if (state.busy.has(app.id)) return;
   state.busy.add(app.id); renderApps();
   try {
@@ -338,7 +348,9 @@ function setSettings(open) {
 $("open-settings").onclick = () => setSettings(true);
 $("close-settings").onclick = () => setSettings(false);
 $("scrim").onclick = () => setSettings(false);
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") { hideMenu(); setSettings(false); } });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("rt-stop-confirm").open) { hideMenu(); setSettings(false); }
+});
 
 async function restartRuntime() {
   await api("/api/vm/start", { method: "POST" });
@@ -349,6 +361,26 @@ $("rt-toggle").onclick = async () => {
   await api(awake ? "/api/vm/sleep" : "/api/vm/start", { method: "POST" });
   refreshRuntime();
 };
+const shutdownDialog = $("rt-stop-confirm");
+$("rt-stop").onclick = () => {
+  shutdownDialog.returnValue = "";
+  shutdownDialog.showModal();
+};
+shutdownDialog.addEventListener("close", async () => {
+  if (shutdownDialog.returnValue !== "shutdown") return;
+  state.requestingShutdown = true;
+  state.shutdownError = "";
+  renderStatus();
+  try {
+    const result = await api("/api/vm/stop?background=1", { method: "POST" });
+    if (result.ok) state.runtime = result.state;
+    else toast(result.error || "Couldn't shut down macOS.", "bad");
+  } catch { toast("Couldn't reach WSML to shut down macOS.", "bad"); }
+  finally {
+    state.requestingShutdown = false;
+    await refreshRuntime();
+  }
+});
 $("open-shared").onclick = () => api("/api/fs/open", { method: "POST" });
 $("export-report").onclick = async () => {
   const r = await api("/api/diagnostics/export", { method: "POST" });
@@ -377,6 +409,7 @@ async function refreshRuntime() {
     const [vm, setup, wins] = await Promise.all([api("/api/vm/status"), api("/api/provision/status"), api("/api/windows")]);
     state.runtime = setup && setup.vm_exists === false ? "not_installed" : vm.state;
     state.setup = setup;
+    state.shutdownError = vm.shutdown_error || "";
     state.running = new Set(Array.isArray(wins) ? wins.map((w) => w.title) : []);
     if (vm.ram_mb) {
       const used = vm.working_set_mb || 0;

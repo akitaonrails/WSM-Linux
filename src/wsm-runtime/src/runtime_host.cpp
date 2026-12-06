@@ -160,14 +160,15 @@ RtStatus RuntimeHost::status() const {
     RtStatus s;
     if (!fs::exists(vm_dir_ + "/vm.toml")) { s.state = RtState::NotInstalled; return s; }
     s.pid = pid();
-    if (!s.pid) { s.state = RtState::Off; return s; }
+    if (!s.pid && !fs::exists(qmp_socket())) return s;
     std::string r;
-    if (!qmp("{\"execute\":\"query-status\"}", r, 1500)) s.state = RtState::Starting;
+    if (!qmp("{\"execute\":\"query-status\"}", r, 1500)) s.state = s.pid ? RtState::Starting : RtState::Off;
     else if (r.find("\"running\": true") != std::string::npos || r.find("\"running\":true") != std::string::npos) s.state = RtState::Running;
     else if (r.find("\"paused\"") != std::string::npos) s.state = RtState::Paused;
     else if (r.find("shutdown") != std::string::npos) s.state = RtState::Stopping;
     else s.state = RtState::Starting;
 
+    if (!s.pid) return s;
     std::ifstream statm("/proc/" + std::to_string(s.pid) + "/statm");
     uint64_t total_pages = 0, rss_pages = 0;
     if (statm >> total_pages >> rss_pages) {
@@ -358,13 +359,36 @@ bool RuntimeHost::force_stop(std::string& err) {
     return false;
 }
 
-bool RuntimeHost::shutdown(std::string& err) {
+bool RuntimeHost::shutdown(std::string& err, uint32_t expected_pid) {
     std::lock_guard<std::mutex> l(mu_);
-    if (!pid()) return true;
+    err.clear();
+    const uint32_t original_pid = expected_pid ? expected_pid : pid();
+    auto gone = [&] {
+        if (original_pid != 0) {
+            // Keep checking the original process even if reims removed the PID file.
+            std::ifstream stat("/proc/" + std::to_string(original_pid) + "/stat");
+            std::string line;
+            if (std::getline(stat, line)) {
+                const auto name_end = line.rfind(')');
+                if (name_end == std::string::npos || name_end + 2 >= line.size()) return false;
+                const char state = line[name_end + 2];
+                if (state != 'Z' && state != 'X') return false;
+            }
+        }
+        std::string response;
+        return !qmp("{\"execute\":\"query-status\"}", response, 1000);
+    };
+    if (gone()) return true;
     std::string r;
     qmp("{\"execute\":\"cont\"}", r);
-    if (reims("stop " + vm_) != 0) { err = "The runtime didn't shut down cleanly."; return false; }
-    return true;
+    const int result = reims("stop " + vm_);
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (gone()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    if (gone()) return true;
+    err = result == 0 ? "The macOS process is still running." : "macOS did not shut down cleanly.";
+    return false;
 }
 
 } // namespace wsm::runtime

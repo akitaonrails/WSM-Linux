@@ -56,6 +56,7 @@ std::atomic<bool> g_running{true};
 // Set once removal of macOS support starts: background loops stand down and the API refuses
 // everything except the uninstall page and its status, so nothing can restart the runtime.
 std::atomic<bool> g_uninstalling{false};
+std::atomic<uint64_t> g_launch_generation{0};
 
 void signal_handler(int) {
     g_running.store(false);
@@ -870,20 +871,50 @@ int main() {
         }
     }
 
+    std::mutex runtime_lifecycle_mu;
+    std::mutex shutdown_result_mu;
+    std::atomic<bool> shutdown_running{false};
+    std::atomic<uint32_t> shutdown_pid{0};
+    bool skip_warm_start = false;
+    std::string shutdown_error;
+    std::thread shutdown_thread;
+    auto shutdown_runtime = [&] {
+        std::string error;
+        auto current = runtime.status();
+        if (current.pid) shutdown_pid.store(current.pid);
+        if (current.state == wsm::runtime::RtState::Paused) runtime.resume(error);
+        if (current.pid && (streamer.watching() || current.state == wsm::runtime::RtState::Paused)) {
+            streamer.quick("sync; sudo shutdown -h now", nullptr, 6000);
+        }
+        runtime.shutdown(error, shutdown_pid.load());
+        {
+            std::lock_guard result_lock(shutdown_result_mu);
+            shutdown_error = error;
+            if (error.empty()) shutdown_pid.store(0);
+            shutdown_running.store(false);
+        }
+        return error;
+    };
+
     // Warm runtime lifecycle, virtio disk profile confirmation, auto-pause, and idle zstd compaction
     std::thread([&] {
         sleep_ms(3000);
         std::string e;
-        if (runtime.status().state != wsm::runtime::RtState::NotInstalled &&
-            fs::exists(wsm_root + "/runtime/config/runtime-ready.json")) {
-            runtime.ensure_running(e);
+        {
+            std::lock_guard lifecycle_lock(runtime_lifecycle_mu);
+            if (g_running.load() && !skip_warm_start && !g_uninstalling.load() &&
+                runtime.status().state != wsm::runtime::RtState::NotInstalled &&
+                fs::exists(wsm_root + "/runtime/config/runtime-ready.json")) {
+                runtime.ensure_running(e);
+            }
         }
         int64_t idle_since = 0;
         bool reached = false;
         while (g_running.load()) {
             for (int i = 0; i < 50 && g_running.load(); ++i) sleep_ms(100);
             if (!g_running.load()) break;
-            if (g_uninstalling.load()) continue;
+            std::unique_lock lifecycle_lock(runtime_lifecycle_mu, std::try_to_lock);
+            if (!lifecycle_lock.owns_lock() || shutdown_running.load() || g_uninstalling.load()) continue;
 
             auto st = runtime.status().state;
             reached |= streamer.watching();
@@ -1057,6 +1088,8 @@ int main() {
         std::lock_guard<std::mutex> lock(api_mutex);
 
         const bool is_get = (method == "GET" || method == "HEAD");
+        const bool starts_runtime = method == "POST" && (path == "/api/vm/start" || path == "/api/apps/launch" ||
+            path == "/api/apps/install" || path == "/api/apps/add-builtin" || path == "/api/setup/begin");
         const bool uninstall_view = is_get && (path == "/uninstall" ||
             (g_uninstalling.load() && (path == "/" || path == "/index.html" || path == "/setup" || path == "/setup.html")));
         if (!is_get && method != "OPTIONS" && !request_from_this_app(req)) {
@@ -1064,6 +1097,10 @@ int main() {
         } else if (g_uninstalling.load() && !uninstall_view && method != "OPTIONS" &&
                    !(is_get && (path.rfind("/ui/", 0) == 0 || path == "/api/uninstall/status"))) {
             resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"WSML is being removed from this computer.\"}");
+        } else if (shutdown_running.load() && !is_get && method != "OPTIONS") {
+            resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"macOS is shutting down. Try again when it has stopped.\"}");
+        } else if (starts_runtime && shutdown_pid.load() && !fs::exists(runtime.vm_dir() + "/qemu.pid")) {
+            resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"The previous macOS process may still be running. Retry shutdown first.\"}");
         } else if (method == "OPTIONS") {
             resp = http_response(204, "No Content", "");
         } else if (uninstall_view) {
@@ -1305,11 +1342,22 @@ int main() {
             auto rep = wsm::core::probe_host_system(wsm_root);
             resp = http_response(200, "OK", wsm::core::host_report_to_json(rep));
         } else if (method == "GET" && path == "/api/vm/status") {
+            const bool stopping_before_status = shutdown_running.load();
             auto st = vm.status(guest_bridge.is_connected());
-            auto rt = runtime.status();
+            // Leave QEMU's control socket to the shutdown worker while it is stopping the guest.
+            auto rt = stopping_before_status
+                ? wsm::runtime::RtStatus{wsm::runtime::RtState::Stopping, shutdown_pid.load(), 0}
+                : runtime.status();
             std::ostringstream body;
             std::string state = wsm::runtime::rt_state_name(rt.state);
             if (rt.state == wsm::runtime::RtState::Running && !streamer.watching()) state = "waiting_for_guest";
+            std::string stop_error;
+            {
+                std::lock_guard result_lock(shutdown_result_mu);
+                if (stopping_before_status || shutdown_running.load()) state = "stopping";
+                stop_error = shutdown_error;
+                if (state == "stopped" && !stop_error.empty()) state = "shutdown_failed";
+            }
             auto rsz = runtime_size(wsm_root);
             body << "{\"state\":\"" << state << "\",\"working_set_mb\":" << rt.working_set_mb
                  << ",\"legacy_state\":\"" << vm_state_to_string(st.state)
@@ -1320,6 +1368,7 @@ int main() {
                  << ",\"guest_connected\":" << (streamer.watching() ? "true" : "false")
                  << ",\"open_windows\":" << streamer.window_count()
                  << ",\"last_error\":\"" << json_escape_str(st.last_error) << "\""
+                 << ",\"shutdown_error\":\"" << json_escape_str(stop_error) << "\""
                  << ",\"qemu_log_tail\":\"" << json_escape_str(vm.read_qemu_log_tail(25)) << "\""
                  << ",\"vcpus\":" << rsz.first
                  << ",\"ram_mb\":" << rsz.second
@@ -1344,9 +1393,32 @@ int main() {
             std::string e; bool ok = runtime.pause(e);
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
         } else if (method == "POST" && path == "/api/vm/stop") {
-            if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
-            std::string e; runtime.shutdown(e);
-            resp = http_response(200, "OK", "{\"ok\":true,\"state\":\"stopped\"}");
+            std::unique_lock lifecycle_lock(runtime_lifecycle_mu, std::try_to_lock);
+            if (installer.busy() || provisioner.busy()) {
+                resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"Try again after the installation finishes.\"}");
+            } else if (!lifecycle_lock.owns_lock()) {
+                resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"WSML is finishing a runtime operation. Try again shortly.\"}");
+            } else {
+                if (shutdown_thread.joinable()) shutdown_thread.join();
+                skip_warm_start = true;
+                g_launch_generation.fetch_add(1);
+                {
+                    std::lock_guard result_lock(shutdown_result_mu);
+                    shutdown_error.clear();
+                    shutdown_running.store(true);
+                }
+                if (query == "background=1") {
+                    shutdown_thread = std::thread([&] {
+                        std::lock_guard lifecycle_lock(runtime_lifecycle_mu);
+                        shutdown_runtime();
+                    });
+                    resp = http_response(202, "Accepted", "{\"ok\":true,\"state\":\"stopping\"}");
+                } else {
+                    std::string error = shutdown_runtime();
+                    resp = error.empty() ? http_response(200, "OK", "{\"ok\":true,\"state\":\"stopped\"}")
+                        : http_response(503, "Service Unavailable", "{\"ok\":false,\"error\":\"" + json_escape_str(error) + "\"}");
+                }
+            }
         } else if (method == "POST" && path == "/api/vm/compact") {
             std::ofstream(wsm_root + "/runtime/config/compact-pending") << "asked\n";
             resp = http_response(200, "OK", "{\"ok\":true,\"scheduled\":true}");
@@ -1484,9 +1556,12 @@ int main() {
                 bool sent = streamer.launch_app(info.id, launch_err);
                 if (!sent) {
                     std::string id = info.id;
-                    std::thread([&streamer, id] {
+                    std::thread([&streamer, id, generation = g_launch_generation.load()] {
                         std::string e;
-                        for (int i = 0; i < 60 && !streamer.launch_app(id, e); ++i) sleep_ms(3000);
+                        for (int i = 0; i < 60 && g_running.load() && generation == g_launch_generation.load(); ++i) {
+                            if (streamer.launch_app(id, e)) break;
+                            sleep_ms(3000);
+                        }
                     }).detach();
                 }
                 resp = http_response(200, "OK",
@@ -1579,6 +1654,7 @@ int main() {
     }
 
     ::close(listen_sock);
+    if (shutdown_thread.joinable()) shutdown_thread.join();
 
     // A removal in progress owns the runtime, streamer and files; let it finish before tearing down.
     for (int i = 0; i < 1200; ++i) {
