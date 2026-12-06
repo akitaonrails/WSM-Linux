@@ -9,9 +9,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -102,27 +103,43 @@ std::string VmManager::build_qemu_command(const VmConfig& cfg) const {
 }
 
 std::string VmManager::read_qemu_log_tail(size_t max_lines) const {
+    if (max_lines == 0) return {};
     std::string path = qemu_log_path_;
     if (path.empty()) {
-        std::string cand = resolve_wsm_root() + "/runtime/reims-ctl/vms/wsm-default/logs/qemu.log";
-        if (std::filesystem::exists(cand)) path = cand;
+        path = resolve_wsm_root() + "/runtime/reims-ctl/vms/wsm-default/logs/qemu.log";
     }
-    if (path.empty() || !std::filesystem::exists(path)) return {};
-    std::ifstream f(path);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return {};
-    std::deque<std::string> lines;
+
+    const std::streamoff end = f.tellg();
+    if (end <= 0) return {};
+    std::array<char, 8192> block;
+    std::streamoff pos = end;
+    std::streamoff start = 0;
+    size_t remaining = max_lines;
+    while (pos > 0 && remaining > 0) {
+        const auto count = std::min(pos, static_cast<std::streamoff>(block.size()));
+        pos -= count;
+        f.seekg(pos);
+        if (!f.read(block.data(), count)) return {};
+        for (auto i = count; i > 0; --i) {
+            // A final newline terminates the last line without introducing another one.
+            if (block[i - 1] == '\n' && pos + i != end && --remaining == 0) {
+                start = pos + i;
+                break;
+            }
+        }
+    }
+
+    f.seekg(start);
+    std::string tail;
     std::string line;
-    while (std::getline(f, line)) {
+    for (size_t i = 0; i < max_lines && std::getline(f, line); ++i) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        lines.push_back(line);
-        if (lines.size() > max_lines) lines.pop_front();
+        if (i != 0) tail += '\n';
+        tail += line;
     }
-    std::ostringstream oss;
-    for (size_t i = 0; i < lines.size(); ++i) {
-        oss << lines[i];
-        if (i + 1 < lines.size()) oss << "\n";
-    }
-    return oss.str();
+    return tail;
 }
 
 bool VmManager::start(const VmConfig& cfg, std::string& err) {
