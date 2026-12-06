@@ -109,9 +109,9 @@ bool is_sensitive_linux_entry(const std::string& name) {
     return false;
 }
 
-bool send_all(int s, const char* p, size_t n) {
+bool send_all(int s, const char* p, size_t n, int flags = 0) {
     while (n) {
-        ssize_t k = ::send(s, p, std::min<size_t>(n, 1u << 20), MSG_NOSIGNAL);
+        ssize_t k = ::send(s, p, std::min<size_t>(n, 1u << 20), MSG_NOSIGNAL | flags);
         if (k <= 0) return false;
         p += k;
         n -= static_cast<size_t>(k);
@@ -581,11 +581,14 @@ void WebDavServer::serve(int s) {
                    << "Last-Modified: " << http_date(to_time_t(fs::last_write_time(t.path, ec))) << "\r\n";
                 if (ranged) hd << "Content-Range: bytes " << from << "-" << to_ << "/" << size << "\r\n";
                 hd << "\r\n";
-                if (!send_all(s, hd.str())) break;
-                if (r.method == "GET" && len) {
+                const bool has_body = r.method == "GET" && len != 0;
+                const std::string header = hd.str();
+                // Let TCP send a short file or range with its response headers.
+                if (!send_all(s, header.data(), header.size(), has_body ? MSG_MORE : 0)) break;
+                if (has_body) {
                     std::ifstream f(t.path, std::ios::binary);
                     f.seekg(static_cast<std::streamoff>(from));
-                    std::vector<char> b(1u << 20);
+                    std::vector<char> b(static_cast<size_t>(std::min<uint64_t>(len, 1u << 20)));
                     uint64_t left = len;
                     bool okw = true;
                     while (left && f && okw) {
