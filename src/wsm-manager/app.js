@@ -373,10 +373,12 @@ async function refreshApps() {
   renderApps();
 }
 async function refreshRuntime() {
+  let previous;
   try {
     const [vm, setup, wins] = await Promise.all([api("/api/vm/status"), api("/api/provision/status"), api("/api/windows")]);
     state.runtime = setup && setup.vm_exists === false ? "not_installed" : vm.state;
     state.setup = setup;
+    previous = state.running;
     state.running = new Set(Array.isArray(wins) ? wins.map((w) => w.title) : []);
     if (vm.ram_mb) {
       const used = vm.working_set_mb || 0;
@@ -387,7 +389,17 @@ async function refreshRuntime() {
     }
   } catch { state.runtime = "unknown"; }
   renderStatus();
-  renderApps();
+  const shelf = $("shelf");
+  if (!shelf.dataset.painted) {
+    renderApps();
+    return;
+  }
+  if (!previous) return;
+  for (const app of state.apps) {
+    if (previous.has(app.name) === state.running.has(app.name)) continue;
+    const tile = shelf.querySelector(`.tile[data-id="${CSS.escape(app.id)}"]`);
+    if (tile) syncTileState(tile, app);
+  }
 }
 
 // The runtime's disk speed matters more than anything else. Say so once if it's a hard disk.
