@@ -25,6 +25,7 @@ extern "C" {
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -698,8 +699,7 @@ struct RootlessCompositor::Impl {
     void wake_pump() {
         if (wakeup_fd >= 0) {
             uint64_t one = 1;
-            ssize_t r = ::write(wakeup_fd, &one, sizeof(one));
-            (void)r;
+            while (::write(wakeup_fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
         }
     }
 
@@ -1261,6 +1261,8 @@ RootlessCompositor::~RootlessCompositor() { stop(); }
 
 bool RootlessCompositor::start(InputCallbacks callbacks, std::string& err) {
     if (impl_->running.load()) return true;
+    if (impl_->pump_thread.joinable()) stop();  // A previous Wayland connection closed.
+    impl_->headless_mode = false;
     impl_->callbacks = std::move(callbacks);
     impl_->tiling_mode = std::filesystem::exists(core::resolve_wsm_root() + "/runtime/config/hyprland-tile");
 
@@ -1313,49 +1315,52 @@ bool RootlessCompositor::start(InputCallbacks callbacks, std::string& err) {
     }
 
     impl_->wakeup_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (impl_->wakeup_fd < 0) {
+        err = std::string("Could not create compositor eventfd: ") + std::strerror(errno);
+        stop();
+        return false;
+    }
     std::atomic<bool> ready{false};
     impl_->pump_thread = std::thread([this, &ready]() {
         impl_->running.store(true);
         ready.store(true);
 
+        auto* display = impl_->display;
         bool quit = false;
         while (!quit) {
-            if (!impl_->headless_mode && impl_->display) {
-                {
-                    std::lock_guard<std::recursive_mutex> lk(impl_->mutex);
-                    wl_display_dispatch_pending(impl_->display);
-                    wl_display_flush(impl_->display);
+            pollfd fds[] = {{impl_->wakeup_fd, POLLIN, 0},
+                            {display ? wl_display_get_fd(display) : -1, POLLIN, 0}};
+            if (display) {
+                std::lock_guard<std::recursive_mutex> lk(impl_->mutex);
+                if (wl_display_prepare_read(display) < 0) {
+                    if (wl_display_dispatch_pending(display) < 0) break;
+                    continue;
                 }
-                struct pollfd fds[2]{};
-                fds[0].fd = wl_display_get_fd(impl_->display);
-                fds[0].events = POLLIN;
-                fds[1].fd = impl_->wakeup_fd;
-                fds[1].events = POLLIN;
-                int pr = ::poll(fds, 2, 25);
-                {
-                    std::lock_guard<std::recursive_mutex> lk(impl_->mutex);
-                    if (wl_display_prepare_read(impl_->display) == 0) {
-                        struct pollfd dfd{wl_display_get_fd(impl_->display), POLLIN, 0};
-                        if (::poll(&dfd, 1, 0) > 0 && (dfd.revents & POLLIN)) {
-                            wl_display_read_events(impl_->display);
-                        } else {
-                            wl_display_cancel_read(impl_->display);
-                        }
+                if (wl_display_flush(display) < 0) {
+                    if (errno != EAGAIN) {
+                        wl_display_cancel_read(display);
+                        break;
                     }
-                    wl_display_dispatch_pending(impl_->display);
+                    fds[1].events |= POLLOUT;
                 }
-                if (pr > 0 && (fds[1].revents & POLLIN)) {
-                    uint64_t val = 0;
-                    ssize_t r = ::read(impl_->wakeup_fd, &val, sizeof(val));
-                    (void)r;
+            }
+            int rc;
+            do { rc = ::poll(fds, 2, -1); } while (rc < 0 && errno == EINTR);
+            if (display) {
+                // Finish the prepared read before taking the mutex: Vulkan WSI can
+                // also read this display while presenting on another thread.
+                if (rc > 0 && (fds[1].revents & POLLIN)) {
+                    if (wl_display_read_events(display) < 0) break;
+                    std::lock_guard<std::recursive_mutex> lk(impl_->mutex);
+                    if (wl_display_dispatch_pending(display) < 0) break;
+                } else {
+                    wl_display_cancel_read(display);
                 }
-            } else {
-                struct pollfd pfd{impl_->wakeup_fd, POLLIN, 0};
-                if (::poll(&pfd, 1, 25) > 0) {
-                    uint64_t val = 0;
-                    ssize_t r = ::read(impl_->wakeup_fd, &val, sizeof(val));
-                    (void)r;
-                }
+            }
+            if (rc < 0 || ((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL))) break;
+            if (fds[0].revents & POLLIN) {
+                uint64_t val;
+                (void)::read(impl_->wakeup_fd, &val, sizeof(val));
             }
 
             std::deque<Impl::Cmd> batch;
@@ -1409,6 +1414,8 @@ void RootlessCompositor::stop() {
     }
     if (impl_->pump_thread.joinable()) {
         impl_->pump_thread.join();
+        std::lock_guard<std::mutex> qlk(impl_->cmd_mutex);
+        impl_->cmd_queue.clear();
     }
     if (impl_->wakeup_fd >= 0) {
         ::close(impl_->wakeup_fd);
@@ -1433,10 +1440,12 @@ void RootlessCompositor::stop() {
     if (impl_->vk_instance) {
         vkDestroyInstance(impl_->vk_instance, nullptr);
         impl_->vk_instance = VK_NULL_HANDLE;
+        impl_->vk_phys = VK_NULL_HANDLE;
     }
 
     if (impl_->cursor_surface) { wl_surface_destroy(impl_->cursor_surface); impl_->cursor_surface = nullptr; }
     if (impl_->cursor_theme) { wl_cursor_theme_destroy(impl_->cursor_theme); impl_->cursor_theme = nullptr; }
+    impl_->default_cursor_img = nullptr;
     if (impl_->pointer) { wl_pointer_destroy(impl_->pointer); impl_->pointer = nullptr; }
     if (impl_->keyboard) { wl_keyboard_destroy(impl_->keyboard); impl_->keyboard = nullptr; }
     if (impl_->seat) { wl_seat_destroy(impl_->seat); impl_->seat = nullptr; }
@@ -1647,7 +1656,7 @@ bool RootlessCompositor::present_bgra_frame(uint64_t window_id, uint32_t width, 
         pi.pSwapchains = &entry.swapchain;
         pi.pImageIndices = &img_idx;
         VkResult pr = vkQueuePresentKHR(impl_->vk_queue, &pi);
-        wl_display_flush(impl_->display);
+        if (wl_display_flush(impl_->display) < 0 && errno == EAGAIN) impl_->wake_pump();
         if (pr == VK_ERROR_OUT_OF_DATE_KHR) {
             entry.needs_recreate = true;
             return false;

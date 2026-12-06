@@ -207,6 +207,9 @@ int main() {
         comp.destroy_window(4242);
         sleep_ms(50);
         comp.stop();
+        WSM_CHECK(comp.start({}, comp_err));
+        WSM_CHECK(comp.list_windows().empty());
+        comp.stop();
     }
 
     std::cout << "[test] 8. Apple .icns -> PNG & ICO extractor...\n";
