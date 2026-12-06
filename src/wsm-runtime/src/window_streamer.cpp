@@ -1085,7 +1085,7 @@ void WindowStreamer::vnc_loop() {
         ok = ok && request(false);
         if (ok) vnc_live_.store(true);
 
-        std::vector<uint8_t> row;
+        std::vector<uint8_t> band;
         struct timeval rto{3, 0};
         ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof(rto));
         while (ok && running_.load()) {
@@ -1104,12 +1104,25 @@ void WindowStreamer::vnc_loop() {
                     int rx = be16(b), ry = be16(b + 2), rw = be16(b + 4), rh = be16(b + 6);
                     int32_t enc = static_cast<int32_t>(be32(b + 8));
                     if (enc == 0) {
-                        row.resize(static_cast<size_t>(rw) * 4);
-                        for (int y = 0; y < rh; ++y) {
-                            if (!sock_read(s, row.data(), row.size())) { ok = false; break; }
+                        if (rw == 0 || rh == 0) continue;
+                        const size_t row_bytes = static_cast<size_t>(rw) * 4;
+                        const int rows_per_band = std::max<size_t>(1, (64 * 1024) / row_bytes);
+                        band.resize(row_bytes * std::min(rh, rows_per_band));
+                        for (int y = 0; y < rh; y += rows_per_band) {
+                            const int rows = std::min(rows_per_band, rh - y);
+                            if (!sock_read(s, band.data(), row_bytes * rows)) { ok = false; break; }
                             std::lock_guard<std::mutex> lk(fb_mu_);
-                            if (ry + y < fb_h_ && rx + rw <= fb_w_)
-                                std::memcpy(&fb_[(static_cast<size_t>(ry + y) * fb_w_ + rx) * 4], row.data(), row.size());
+                            const int destination_row = ry + y;
+                            if (destination_row >= fb_h_ || rx + rw > fb_w_) continue;
+                            const int copied_rows = std::min(rows, fb_h_ - destination_row);
+                            const size_t stride = static_cast<size_t>(fb_w_) * 4;
+                            auto* dst = fb_.data() + destination_row * stride + rx * 4;
+                            if (row_bytes == stride) {
+                                std::memcpy(dst, band.data(), row_bytes * copied_rows);
+                            } else {
+                                for (int row = 0; row < copied_rows; ++row)
+                                    std::memcpy(dst + row * stride, band.data() + row * row_bytes, row_bytes);
+                            }
                         }
                         dx0 = std::min(dx0, rx); dy0 = std::min(dy0, ry);
                         dx1 = std::max(dx1, rx + rw); dy1 = std::max(dy1, ry + rh);
