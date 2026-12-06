@@ -741,7 +741,11 @@ void WindowStreamer::start() {
 }
 
 void WindowStreamer::stop() {
-    if (!running_.exchange(false)) return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!running_.exchange(false)) return;
+    }
+    windows_cv_.notify_one();
     int wp = watch_pid_.load();
     if (wp > 0) kill_proc_group(wp);
     cap_cv_.notify_all();
@@ -936,6 +940,7 @@ void WindowStreamer::apply_window_list(const std::string& list) {
 
     std::vector<uint32_t> gone;
     std::lock_guard<std::mutex> lk(mu_);
+    const bool was_empty = wins_.empty();
     {
         std::string sig;
         for (auto& [wid, g] : seen)
@@ -983,6 +988,7 @@ void WindowStreamer::apply_window_list(const std::string& list) {
             if (moved) { g.last_hash = 0; g.changed_ms = now_ms(); sync_host_window(g); }
         }
     }
+    if (was_empty && !wins_.empty()) windows_cv_.notify_one();
 }
 
 // Caller holds mu_.
@@ -1182,8 +1188,8 @@ void WindowStreamer::capture_loop() {
                 it = alive(it->first) ? std::next(it) : frames_by_win_.erase(it);
         }
         if (list.empty()) {
-            std::unique_lock<std::mutex> lk(cap_mu_);
-            cap_cv_.wait_for(lk, std::chrono::milliseconds(150));
+            std::unique_lock<std::mutex> lk(mu_);
+            windows_cv_.wait(lk, [&] { return !wins_.empty() || !running_.load(); });
             continue;
         }
 

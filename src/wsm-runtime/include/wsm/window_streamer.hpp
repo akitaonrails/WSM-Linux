@@ -130,6 +130,7 @@ private:
     mutable std::atomic<int64_t> last_activity_ms_{0};
 
     mutable std::mutex mu_;
+    std::condition_variable windows_cv_;
     std::map<uint32_t, GuestWin> wins_;
     std::map<uint32_t, std::pair<int, int>> pid_offset_;  // host = runtime + offset
     std::map<uint32_t, int64_t> pid_empty_since_;
