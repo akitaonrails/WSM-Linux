@@ -186,10 +186,16 @@ function renderApps() {
 async function openApp(app) {
   if (state.busy.has(app.id)) return;
   state.busy.add(app.id); renderApps();
+  let error;
   try {
     const r = await api("/api/apps/launch", { method: "POST", body: app.id });
-    if (r.ok === false) toast(r.error || `${app.name} couldn't open.`, "bad");
-  } catch { toast("WSML's background service isn't responding. Close and reopen WSML.", "bad"); }
+    if (!r.ok) error = r.error || `${app.name} couldn't open.`;
+  } catch { error = "WSML's background service isn't responding. Close and reopen WSML."; }
+  if (error) {
+    toast(error, "bad");
+    state.busy.delete(app.id); renderApps();
+    return;
+  }
   // Keep bouncing until its window shows up (or give up after a while).
   const t0 = Date.now();
   const wait = setInterval(() => {

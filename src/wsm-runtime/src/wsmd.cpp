@@ -1478,21 +1478,25 @@ int main() {
                 std::string start_err;
                 auto t0 = steady_ms();
                 const bool was_running = runtime.status().state == wsm::runtime::RtState::Running;
-                runtime.ensure_running(start_err);
-                if (!was_running || !streamer.watching()) streamer.kick();
-                std::string launch_err;
-                bool sent = streamer.launch_app(info.id, launch_err);
-                if (!sent) {
-                    std::string id = info.id;
-                    std::thread([&streamer, id] {
-                        std::string e;
-                        for (int i = 0; i < 60 && !streamer.launch_app(id, e); ++i) sleep_ms(3000);
-                    }).detach();
+                if (!runtime.ensure_running(start_err)) {
+                    resp = http_response(503, "Service Unavailable",
+                                         "{\"ok\":false,\"error\":\"" + json_escape_str(start_err) + "\"}");
+                } else {
+                    if (!was_running || !streamer.watching()) streamer.kick();
+                    std::string launch_err;
+                    bool sent = streamer.launch_app(info.id, launch_err);
+                    if (!sent) {
+                        std::string id = info.id;
+                        std::thread([&streamer, id] {
+                            std::string e;
+                            for (int i = 0; i < 60 && !streamer.launch_app(id, e); ++i) sleep_ms(3000);
+                        }).detach();
+                    }
+                    resp = http_response(200, "OK",
+                                         std::string("{\"ok\":true,\"dispatched\":") + (sent ? "true" : "false") +
+                                         ",\"ms\":" + std::to_string(steady_ms() - t0) +
+                                         ",\"runtime_state\":\"" + std::string(wsm::runtime::rt_state_name(runtime.status().state)) + "\"}");
                 }
-                resp = http_response(200, "OK",
-                                     std::string("{\"ok\":true,\"dispatched\":") + (sent ? "true" : "false") +
-                                     ",\"ms\":" + std::to_string(steady_ms() - t0) +
-                                     ",\"runtime_state\":\"" + std::string(wsm::runtime::rt_state_name(runtime.status().state)) + "\"}");
             }
         } else if (method == "POST" && path == "/api/apps/remove") {
             std::string app_id = extract_http_body(req);
