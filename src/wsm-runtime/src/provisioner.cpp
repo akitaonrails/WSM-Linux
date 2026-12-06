@@ -1,4 +1,5 @@
 #include "wsm/provisioner.hpp"
+#include "wsm/provision_recovery_checks.hpp"
 #include "wsm/host_probe.hpp"
 #include "wsm/paths.hpp"
 #include "wsm/qmp_unix.hpp"
@@ -474,9 +475,25 @@ bool Provisioner::step_boot_recovery() {
     return true;
 }
 
-bool Provisioner::step_install() {
+bool Provisioner::step_install(bool preserve_existing) {
     auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) { return screen_dump(p, w, h); };
     set(ProvState::PreparingDisk, 46, "Preparing the disk");
+    if (preserve_existing) {
+        const std::string probe = detail::staged_install_probe;
+        if (!guest_shell(probe) || wait_verdict(dump, 90, nullptr) != Verdict::Green) {
+            fail("The staged macOS installation could no longer be verified. No disk was erased.");
+            return false;
+        }
+        // Never prepare a disk or copy an installer on this path. Repeat the check in
+        // the command that actually starts the installer so a stale receipt is not enough.
+        set(ProvState::Installing, 58, "Installing macOS", "Reusing the existing disk and installer");
+        if (!guest_shell(probe + " && \"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\" ")) {
+            fail("The macOS installer command could not be sent.");
+            return false;
+        }
+        return true;
+    }
+
     guest_shell(
         "if [ -d '/Volumes/Macintosh HD/Applications' ] || [ -d /Volumes/MacintoshHD/Applications ]; then true; else "
         "T=; for d in $(diskutil list internal physical | grep '^/dev/disk' | cut -d' ' -f1); do "
@@ -513,14 +530,27 @@ bool Provisioner::step_install() {
     }
 
     set(ProvState::Installing, 58, "Installing macOS", "Your Linux desktop can be used normally meanwhile");
-    guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1) && "
-                "\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"");
+    if (!guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1) && "
+                "\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"")) {
+        fail("The macOS installer command could not be sent.");
+        return false;
+    }
     return true;
 }
 
 std::string Provisioner::installed_marker() const {
     // Lives in the VM directory so deleting the runtime also forgets that macOS was installed.
     return vm_dir_ + "/.wsml-macos-installed";
+}
+
+std::string Provisioner::install_started_marker() const {
+    // This is a receipt, not proof macOS finished installing.
+    return vm_dir_ + "/.wsml-install-started";
+}
+
+std::string Provisioner::install_retry_marker() const {
+    // Recovery positively identified an incomplete install. Retry must reuse the disk.
+    return vm_dir_ + "/.wsml-install-retry";
 }
 
 std::string Provisioner::configured_marker() const {
@@ -760,9 +790,23 @@ bool Provisioner::step_first_boot_setup() {
     if (ok) {
         set(ProvState::FirstBoot, 95, "Setting up macOS for WSML", "Account, sign-in and remote access");
         auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) { return screen_dump(p, w, h); };
-        guest_shell("P=$(dirname \"$(ls /Volumes/*/wsm-offline-setup.sh | head -1)\") && sh \"$P/wsm-offline-setup.sh\" \"$P\"");
-        ok = wait_verdict(dump, 300, nullptr) == Verdict::Green;
-        if (!ok) err = "macOS couldn't be set up for WSML.";
+        const std::string setup =
+            "P=$(dirname \"$(ls /Volumes/*/wsm-offline-setup.sh | head -1)\") && sh \"$P/wsm-offline-setup.sh\"";
+        const bool sent = guest_shell(setup + " \"$P\"");
+        const auto result = sent ? wait_verdict(dump, 300, nullptr) : Verdict::None;
+        ok = result == Verdict::Green;
+        if (!ok) {
+            err = "macOS couldn't be set up for WSML.";
+            const bool verified = read_all(installed_marker()) == "Recovery setup verified\n";
+            if (vm_ == "wsm-default" && !verified && result == Verdict::Red &&
+                guest_shell(detail::staged_install_probe) &&
+                wait_verdict(dump, 60, nullptr) == Verdict::Green) {
+                if (std::ofstream(install_retry_marker()) << "Recovery confirmed a staged-only install\n") {
+                    log("Recovery identified a staged install with no APFS System or Data volume");
+                    err = "macOS installation did not finish. Try again to reuse the existing disk and installer.";
+                }
+            }
+        }
     } else {
         err = "WSML couldn't start macOS's recovery system to finish the setup.";
     }
@@ -781,6 +825,9 @@ bool Provisioner::step_first_boot_setup() {
     std::error_code ec;
     fs::remove_all(dir, ec);
     if (!ok) { fail(err); return false; }
+    std::ofstream(installed_marker()) << "Recovery setup verified\n";
+    fs::remove(install_started_marker(), ec);
+    fs::remove(install_retry_marker(), ec);
     std::ofstream(configured_marker()) << "account and remote login set up\n";
     return first_sign_in();
 }
@@ -905,15 +952,29 @@ void Provisioner::run() {
         return;
     }
     if (!step_create_runtime()) return;
-    // A restarted setup must not drive the installed system as if it were the Recovery installer.
-    const bool resumed = fs::exists(installed_marker());
+    const bool retry_install = detail::should_retry_staged_install(
+        fs::exists(install_retry_marker()),
+        read_all(installed_marker()) == "Recovery setup verified\n",
+        fs::exists(configured_marker()));
+    // Legacy builds wrote .wsml-macos-installed at launch, not on completion.
+    // In either case resume cautiously and let Recovery verify the installation.
+    const bool resumed = !retry_install &&
+        (fs::exists(install_started_marker()) || fs::exists(installed_marker()) ||
+         fs::exists(configured_marker()));
     if (resumed) {
-        log("macOS is already installed on this runtime; resuming at first boot");
+        log("A macOS install was previously started; resuming at first boot");
         set(ProvState::Installing, 92, "Installing macOS", "Your Linux desktop can be used normally meanwhile");
     } else {
         if (!step_boot_recovery()) return;
-        if (!step_install()) return;
-        std::ofstream(installed_marker()) << "startosinstall launched\n";
+        if (!step_install(retry_install)) return;
+        if (!(std::ofstream(install_started_marker()) << "installer command submitted\n")) {
+            fail("Could not save macOS installation progress.");
+            return;
+        }
+        // Keep a receipt for interrupted attempts. A later Recovery pass can classify it again.
+        std::error_code ec;
+        fs::remove(install_retry_marker(), ec);
+        if (ec) { fail("Could not save macOS installation retry state."); return; }
     }
     // Once the Recovery pass has configured macOS, a restarted setup only needs to sign in.
     if (!fs::exists(configured_marker()) && !step_wait_first_boot(resumed)) return;
