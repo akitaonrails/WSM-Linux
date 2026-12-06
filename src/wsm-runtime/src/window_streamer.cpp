@@ -35,6 +35,7 @@ namespace wsm::runtime {
 namespace fs = std::filesystem;
 
 namespace {
+constexpr int64_t kInputCaptureWindowMs = 1500;
 
 std::string b64_decode(const std::string& in) {
     static int T[256];
@@ -1188,7 +1189,8 @@ void WindowStreamer::capture_loop() {
         }
 
         int64_t t0 = now_ms();
-        const bool typing = now_ms() - last_input_ms_.load() < 1500;
+        const int64_t input_at_start = last_input_ms_.load();
+        const bool typing = now_ms() - input_at_start < kInputCaptureWindowMs;
         const bool vnc = vnc_live_.load() && !typing;
         int bpp = 4;
 
@@ -1314,6 +1316,7 @@ void WindowStreamer::capture_loop() {
         }
         if (fb_lock.owns_lock()) fb_lock.unlock();
 
+        bool presented = false;
         for (Out& o : outs) {
             const size_t stride = static_cast<size_t>(o.pw) * 4;
             for (size_t i = 3; i < o.px.size(); i += 4) o.px[i] = 255;
@@ -1329,6 +1332,7 @@ void WindowStreamer::capture_loop() {
                              : compositor_.present_bgra_frame(kIdBase | o.wid, o.pw, o.ph, o.pw * 4, o.px.data(),
                                                               0, o.y0, o.pw, o.y1 - o.y0 + 1);
             if (!ok) continue;
+            presented = true;
             frames_.fetch_add(1);
             if (diag_wait_.exchange(false)) diag_lat_ms_.store(now_ms() - last_input_ms_.load());
             if (o.full || o.y0 < 56) {
@@ -1359,12 +1363,18 @@ void WindowStreamer::capture_loop() {
             std::unique_lock<std::mutex> lk(cap_mu_);
             cap_cv_.wait_for(lk, std::chrono::milliseconds(250), [&] { return cap_kick_.exchange(false) || !running_.load(); });
         } else {
-            int64_t budget = typing ? 8 : 160;
+            // Give an unchanged full-screen dump a little more time before trying again.
+            const int64_t budget = typing ? (presented ? 8 : 12) : 160;
             int64_t spent = now_ms() - t0;
             if (typing) diag_cycle_ms_.store(spent);
             if (spent < budget) {
                 std::unique_lock<std::mutex> lk(cap_mu_);
-                cap_cv_.wait_for(lk, std::chrono::milliseconds(budget - spent), [&] { return cap_kick_.exchange(false) || !running_.load(); });
+                cap_cv_.wait_for(lk, std::chrono::milliseconds(budget - spent), [&] {
+                    if (!running_.load()) return true;
+                    // Passive VNC updates should only interrupt a wait when that feed is in use.
+                    if (typing) return last_input_ms_.load() != input_at_start;
+                    return cap_kick_.exchange(false);
+                });
             }
         }
     }
