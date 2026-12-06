@@ -83,6 +83,16 @@ int main() {
     WSM_CHECK(gpu.dedicated_vram_bytes > 0);
     WSM_CHECK(gpu.ext_external_memory_fd);
     WSM_CHECK(gpu.ext_wayland_surface);
+    wsm::core::HostSystemReport report{};
+    report.kvm = kvm;
+    report.primary_gpu = gpu;
+    WSM_CHECK(wsm::core::host_readiness_issues(report).empty());
+    report.primary_gpu.is_software = true;
+    WSM_CHECK(wsm::core::host_readiness_issues(report).size() == 1);
+    report.primary_gpu = gpu;
+    report.kvm.udmabuf_accessible = false;
+    report.kvm.kernel_supported = false;
+    WSM_CHECK(wsm::core::host_readiness_issues(report).size() == 2);
     std::cout << "       GPU=" << gpu.name
               << " Vulkan=" << gpu.vulkan_api_major << "." << gpu.vulkan_api_minor << "." << gpu.vulkan_api_patch
               << " ExternalMemoryFd=" << gpu.ext_external_memory_fd

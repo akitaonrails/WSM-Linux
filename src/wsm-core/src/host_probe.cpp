@@ -18,6 +18,21 @@ namespace wsm::core {
 
 namespace {
 
+constexpr uint32_t kIntegratedGpu = 1;
+constexpr uint32_t kDiscreteGpu = 2;
+constexpr uint32_t kVirtualGpu = 3;
+constexpr uint32_t kCpuDevice = 4;
+
+int device_preference(uint32_t type) {
+    switch (type) {
+        case kDiscreteGpu: return 4;
+        case kIntegratedGpu: return 3;
+        case kVirtualGpu: return 2;
+        case kCpuDevice: return 0;
+        default: return 1;
+    }
+}
+
 using VkResult = int32_t;
 using VkFlags = uint32_t;
 using VkInstance = void*;
@@ -263,10 +278,9 @@ GpuAdapterInfo probe_primary_gpu() {
                     for (auto d : devs) {
                         VkPhysicalDeviceProperties p{};
                         fnGetProps(d, &p);
-                        if (p.deviceType == 2) { // VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+                        if (device_preference(p.deviceType) > device_preference(chosenProps.deviceType)) {
                             chosen = d;
                             chosenProps = p;
-                            break;
                         }
                     }
 
@@ -274,7 +288,8 @@ GpuAdapterInfo probe_primary_gpu() {
                     info.name = chosenProps.deviceName;
                     info.vendor_id = chosenProps.vendorID;
                     info.device_id = chosenProps.deviceID;
-                    info.is_discrete = (chosenProps.deviceType == 2);
+                    info.is_discrete = chosenProps.deviceType == kDiscreteGpu;
+                    info.is_software = chosenProps.deviceType == kCpuDevice;
                     info.vulkan_api_major = (chosenProps.apiVersion >> 22) & 0x7Fu;
                     info.vulkan_api_minor = (chosenProps.apiVersion >> 12) & 0x3FFu;
                     info.vulkan_api_patch = chosenProps.apiVersion & 0xFFFu;
@@ -355,9 +370,36 @@ HostSystemReport probe_host_system(const std::string& wsm_root) {
     return r;
 }
 
+std::vector<std::string> host_readiness_issues(const HostSystemReport& r) {
+    std::vector<std::string> issues;
+    if (!r.kvm.partition_create_verified) issues.push_back("KVM VM and vCPU creation could not be verified.");
+    if (!r.kvm.kernel_supported) issues.push_back("WSML requires Linux kernel 7.2 or newer.");
+    if (!r.kvm.udmabuf_accessible) issues.push_back("WSML needs read/write access to /dev/udmabuf.");
+    const auto& gpu = r.primary_gpu;
+    if (!gpu.vulkan_supported) {
+        issues.push_back("No Vulkan device was found.");
+    } else if (gpu.is_software) {
+        issues.push_back("Only software Vulkan was found. Install or enable a hardware Vulkan driver.");
+    } else {
+        if (gpu.vulkan_api_major < 1 || (gpu.vulkan_api_major == 1 && gpu.vulkan_api_minor < 3)) {
+            issues.push_back("The Vulkan device must support Vulkan 1.3 or newer.");
+        }
+        if (!gpu.ext_external_memory_fd) issues.push_back("The Vulkan device lacks VK_KHR_external_memory_fd.");
+        if (!gpu.ext_wayland_surface) issues.push_back("The Vulkan driver lacks VK_KHR_wayland_surface.");
+    }
+    return issues;
+}
+
 std::string host_report_to_json(const HostSystemReport& r) {
     std::ostringstream oss;
-    oss << "{\n"
+    const auto issues = host_readiness_issues(r);
+    oss << "{\n  \"hardware_ready\": " << (issues.empty() ? "true" : "false")
+        << ",\n  \"hardware_issues\": [";
+    for (size_t i = 0; i < issues.size(); ++i) {
+        if (i != 0) oss << ", ";
+        oss << '"' << json_escape(issues[i]) << '"';
+    }
+    oss << "],\n"
         << "  \"os_version\": \"" << json_escape(r.os_version) << "\",\n"
         << "  \"kernel_release\": \"" << json_escape(r.kernel_release) << "\",\n"
         << "  \"desktop_session\": \"" << json_escape(r.desktop_session) << "\",\n"
@@ -384,6 +426,7 @@ std::string host_report_to_json(const HostSystemReport& r) {
         << "    \"device_id\": " << r.primary_gpu.device_id << ",\n"
         << "    \"dedicated_vram_mb\": " << (r.primary_gpu.dedicated_vram_bytes / (1024ULL * 1024ULL)) << ",\n"
         << "    \"is_discrete\": " << (r.primary_gpu.is_discrete ? "true" : "false") << ",\n"
+        << "    \"is_software\": " << (r.primary_gpu.is_software ? "true" : "false") << ",\n"
         << "    \"vulkan_supported\": " << (r.primary_gpu.vulkan_supported ? "true" : "false") << ",\n"
         << "    \"vulkan_api\": \"" << r.primary_gpu.vulkan_api_major << "."
                                     << r.primary_gpu.vulkan_api_minor << "."

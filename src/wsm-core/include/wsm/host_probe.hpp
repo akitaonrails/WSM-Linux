@@ -2,6 +2,7 @@
 #include "wsm/paths.hpp"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace wsm::core {
 
@@ -35,6 +36,7 @@ struct GpuAdapterInfo {
     bool ext_external_semaphore_fd = false;
     bool ext_wayland_surface = false;
     bool is_discrete = false;
+    bool is_software = false;
 };
 
 struct HostSystemReport {
@@ -58,6 +60,7 @@ inline KvmCapabilities probe_whpx(bool verify_vm_lifecycle = true) {
 }
 GpuAdapterInfo probe_primary_gpu();
 HostSystemReport probe_host_system(const std::string& wsm_root = wsm::core::resolve_wsm_root());
+std::vector<std::string> host_readiness_issues(const HostSystemReport& r);
 std::string host_report_to_json(const HostSystemReport& r);
 
 } // namespace wsm::core

@@ -51,6 +51,7 @@ Measured on the reference machine (32 threads, 94 GB RAM, RTX 5090, Omarchy) wit
 | **Disk: total** | ~73 GB | Under `~/.local/share/wsml` (or `$WSML_ROOT`). |
 
 `wsml doctor` reports the host's KVM, GPU and free-storage readiness before you start.
+It returns a nonzero exit status if required KVM, kernel, udmabuf or hardware Vulkan checks fail. See `hardware_issues` in the JSON report for details.
 
 #### Arch Linux / Omarchy Prerequisites
 
