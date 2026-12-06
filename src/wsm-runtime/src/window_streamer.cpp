@@ -1441,15 +1441,19 @@ bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
 }
 
 bool WindowStreamer::on_scroll(const proto::InputScrollEvent& ev) {
-    GuestWin g;
-    if (!lookup(ev.window_id, g)) return false;
-    int steps = static_cast<int>(ev.delta_y >= 0 ? ev.delta_y + 0.5f : -ev.delta_y + 0.5f);
-    if (steps < 1) steps = 1;
-    const char* b = ev.delta_y > 0 ? "wheel-up" : "wheel-down";
-    for (int i = 0; i < steps * 3; ++i) {
-        queue_events(std::string("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"") + b +
-                     "\"}},{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"" + b + "\"}}");
+    if ((ev.window_id & kIdBase) == 0) return false;
+    int clicks;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = wins_.find(static_cast<uint32_t>(ev.window_id));
+        if (it == wins_.end()) return false;
+        clicks = it->second.scroll_wheel.consume(ev.delta_y);
     }
+    if (clicks == 0) return true;
+    const char* button = clicks > 0 ? "wheel-up" : "wheel-down";
+    const std::string click = std::string("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"") + button +
+        "\"}},{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"" + button + "\"}}";
+    for (int i = 0; i < std::abs(clicks); ++i) queue_events(click);
     return true;
 }
 

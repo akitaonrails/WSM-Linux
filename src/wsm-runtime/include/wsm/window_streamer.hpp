@@ -13,6 +13,7 @@
 //     naturally while Super stays free for Hyprland bindings.
 #include "wsm/compositor.hpp"
 #include "wsm/protocol.hpp"
+#include "wsm/scroll_wheel.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -96,6 +97,7 @@ private:
         int z = 0;                          // stacking order in the runtime (higher = in front)
         int min_x = 49, min_y = 26;         // macOS minimize ("yellow") button centre, client px
         int zoom_x = 72, zoom_y = 26;       // zoom ("green") button centre
+        ScrollWheel scroll_wheel;
         bool created = false;
         int missing = 0;
         int covered_rects = -1;

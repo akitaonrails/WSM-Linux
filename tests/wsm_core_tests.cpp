@@ -6,6 +6,7 @@
 #include "wsm/protocol.hpp"
 #include "wsm/qmp_unix.hpp"
 #include "wsm/services.hpp"
+#include "wsm/scroll_wheel.hpp"
 #include "wsm/shell_integration.hpp"
 #include "wsm/uninstaller.hpp"
 #include "wsm/webdav_server.hpp"
@@ -120,6 +121,22 @@ int main() {
     WSM_CHECK(wsm::compositor::vk_to_mac_keycode(wsm::compositor::kLinuxEvdevKeyMask | KEY_A) == 0x00);
     WSM_CHECK(wsm::compositor::vk_to_mac_keycode(wsm::compositor::kLinuxEvdevKeyMask | KEY_ENTER) == 0x24);
     WSM_CHECK(wsm::compositor::vk_to_mac_keycode('A') == 0x00);
+
+    // The same wheel travel must deliver the same number of clicks at different
+    // touchpad report rates. Horizontal-only callbacks have zero vertical travel.
+    for (int reports : {8, 64, 128}) {
+        wsm::runtime::ScrollWheel wheel;
+        int up = 0, down = 0;
+        for (int i = 0; i < reports; ++i) up += wheel.consume(8.0f / reports);
+        for (int i = 0; i < reports; ++i) down += wheel.consume(-8.0f / reports);
+        WSM_CHECK(up == 24 && down == -24);
+    }
+    wsm::runtime::ScrollWheel wheel;
+    WSM_CHECK(wheel.consume(0.25f) == 0);
+    WSM_CHECK(wheel.consume(0.0f) == 0);
+    WSM_CHECK(wheel.consume(-0.25f) == 0);
+    WSM_CHECK(wheel.consume(0.25f) == 0);
+    WSM_CHECK(wheel.consume(0.125f) == 1);
 
     std::cout << "[test] 7. End-to-end GuestBridge -> Wayland + Vulkan RootlessCompositor TCP loopback...\n";
     {
