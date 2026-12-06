@@ -1277,9 +1277,18 @@ void WindowStreamer::capture_loop() {
             const size_t stride = static_cast<size_t>(pw) * 4;
             for (int row = 0; row < ph; ++row) {
                 const uint8_t* r = src + (static_cast<size_t>(py + row) * fw + px) * bpp;
-                if (bpp == 4) { std::memcpy(&o.px[row * stride], r, stride); continue; }
                 uint8_t* d = &o.px[row * stride];
-                for (int c = 0; c < pw; ++c, r += 3, d += 4) { d[0] = r[2]; d[1] = r[1]; d[2] = r[0]; }
+                if (bpp == 4) {
+                    std::memcpy(d, r, stride);
+                    for (size_t byte = 3; byte < stride; byte += 4) d[byte] = 255;
+                    continue;
+                }
+                for (int c = 0; c < pw; ++c, r += 3, d += 4) {
+                    d[0] = r[2];
+                    d[1] = r[1];
+                    d[2] = r[0];
+                    d[3] = 255;
+                }
             }
             if (!cover.empty()) {
                 auto pit = clean.find(g.wid);
@@ -1307,6 +1316,7 @@ void WindowStreamer::capture_loop() {
                         else for (size_t i = 0; i < n; i += 4) std::memcpy(d + i, fill, 4);
                     }
             }
+            // Keep the clean crop opaque too, so pixels restored from it do not need another alpha pass.
             if (settled) clean[g.wid] = o.px;
             else if (auto ci = clean.find(g.wid); ci != clean.end() && ci->second.size() != o.px.size()) clean.erase(ci);
             prev_geom[g.wid] = geom;
@@ -1316,7 +1326,6 @@ void WindowStreamer::capture_loop() {
 
         for (Out& o : outs) {
             const size_t stride = static_cast<size_t>(o.pw) * 4;
-            for (size_t i = 3; i < o.px.size(); i += 4) o.px[i] = 255;
             cut_corners(o.px.data(), o.pw, o.ph, key);
             auto& last = prev[o.wid];
             o.full = last.size() != o.px.size();
