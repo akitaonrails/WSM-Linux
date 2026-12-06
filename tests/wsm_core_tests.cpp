@@ -1,5 +1,6 @@
 #include "wsm/app_registry.hpp"
 #include "wsm/compositor.hpp"
+#include "wsm/captured_ppm.hpp"
 #include "wsm/guest_bridge.hpp"
 #include "wsm/host_probe.hpp"
 #include "wsm/paths.hpp"
@@ -57,6 +58,31 @@ int main() {
         }
     } cleanup{tmp_root};
     fs::create_directories(tmp_root + "/shared");
+
+    {
+        const std::string path = tmp_root + "/frame.ppm";
+        const std::string rgb = "\n# abcd12345";
+        const auto write = [&](const std::string& data) {
+            std::ofstream(path, std::ios::binary) << data;
+        };
+        write("P6\n2 2\n255\n" + rgb);
+        wsm::runtime::CapturedPpm first(path);
+        WSM_CHECK(first.pixels && first.width == 2 && first.height == 2);
+        // A later capture may replace the entire file at the original path.
+        write("P6\n2 2\n255\n" + rgb.substr(1));
+        wsm::runtime::CapturedPpm truncated(path);
+        WSM_CHECK(!truncated.pixels);
+        WSM_CHECK(std::memcmp(first.pixels, rgb.data(), rgb.size()) == 0);
+        write("P6\n2147483647 2147483647\n255\n");
+        wsm::runtime::CapturedPpm invalid(path);
+        WSM_CHECK(!invalid.pixels);
+        std::ofstream writer(path, std::ios::binary);
+        writer << "P6\n2 2\n255\n" << rgb << std::flush;
+        wsm::runtime::CapturedPpm held(path);
+        WSM_CHECK(held.pixels);
+        writer.seekp(0); writer << std::string(32, 'z') << std::flush;
+        WSM_CHECK(std::memcmp(held.pixels, rgb.data(), rgb.size()) == 0);
+    }
 
     std::cout << "[test] 1. Protocol header validation...\n";
     wsm::proto::FrameHeader hdr{};
