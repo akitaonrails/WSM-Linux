@@ -270,7 +270,8 @@ int main() {
                 std::string line;
                 while (read_line(cli, line)) {
                     commands.push_back(line);
-                    const char* ret = "{\"return\":{}}\n";
+                    // A read may contain an asynchronous event and the command reply.
+                    const char* ret = "{\"event\":\"TEST\"}\r\n{\"return\":{}}\r\n";
                     (void)::send(cli, ret, std::strlen(ret), MSG_NOSIGNAL);
                 }
                 ::close(cli);

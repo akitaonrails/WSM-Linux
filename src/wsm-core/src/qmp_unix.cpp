@@ -6,6 +6,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -90,13 +91,21 @@ public:
             ::close(sock_);
             sock_ = -1;
         }
+        next_ = end_ = 0;
     }
 
 private:
     bool read_line(std::string& line) {
         line.clear();
-        char ch = 0;
-        while (::recv(sock_, &ch, 1, 0) == 1) {
+        for (;;) {
+            if (next_ == end_) {
+                ssize_t n = ::recv(sock_, input_, sizeof(input_), 0);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                next_ = 0;
+                end_ = static_cast<size_t>(n);
+            }
+            char ch = input_[next_++];
             if (ch == '\n') return true;
             if (ch != '\r') line.push_back(ch);
             if (line.size() > 65536) break;
@@ -105,6 +114,8 @@ private:
     }
 
     int sock_ = -1;
+    char input_[4096];
+    size_t next_ = 0, end_ = 0;
 };
 
 int64_t qmp_now_ms() {
