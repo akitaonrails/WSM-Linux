@@ -20,6 +20,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -161,8 +162,9 @@ private:
     int screen_w_ = 1920, screen_h_ = 1080;
 
     struct Frame { int w = 0, h = 0; std::vector<uint8_t> px; };
+    std::shared_ptr<const Frame> presented_frame(uint32_t wid);
     std::mutex frame_mu_;
-    std::map<uint32_t, Frame> frames_by_win_;
+    std::map<uint32_t, std::shared_ptr<const Frame>> frames_by_win_;
 
     std::atomic<bool> vnc_live_{false};
     std::atomic<int> vnc_sock_{-1};

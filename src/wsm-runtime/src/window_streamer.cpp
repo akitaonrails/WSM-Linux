@@ -781,11 +781,16 @@ std::string WindowStreamer::debug_json() const {
     return o.str();
 }
 
-bool WindowStreamer::debug_dump_frame(uint32_t wid, const std::string& path) {
+std::shared_ptr<const WindowStreamer::Frame> WindowStreamer::presented_frame(uint32_t wid) {
     std::lock_guard<std::mutex> lk(frame_mu_);
     auto it = frames_by_win_.find(wid);
-    if (it == frames_by_win_.end() || it->second.px.empty()) return false;
-    const Frame& f = it->second;
+    return it != frames_by_win_.end() ? it->second : nullptr;
+}
+
+bool WindowStreamer::debug_dump_frame(uint32_t wid, const std::string& path) {
+    const auto frame = presented_frame(wid);
+    if (!frame) return false;
+    const Frame& f = *frame;
     BmpFileHdr bf{};
     BmpInfoHdr bi{};
     bi.biWidth = f.w;
@@ -1158,7 +1163,7 @@ void WindowStreamer::capture_loop() {
     wsm::core::QmpSession qmp(sock_dir + "/wsml-cap.sock", core::resolve_reims_qmp_socket(vmd));
 
     std::vector<uint8_t> shot;
-    std::map<uint32_t, std::vector<uint8_t>> prev;
+    std::map<uint32_t, std::shared_ptr<const Frame>> prev;
     std::map<uint32_t, std::tuple<int, int, int, int>> prev_geom;
     std::map<uint32_t, std::vector<uint8_t>> clean;
     std::set<uint32_t> redo;
@@ -1319,11 +1324,11 @@ void WindowStreamer::capture_loop() {
             for (size_t i = 3; i < o.px.size(); i += 4) o.px[i] = 255;
             cut_corners(o.px.data(), o.pw, o.ph, key);
             auto& last = prev[o.wid];
-            o.full = last.size() != o.px.size();
+            o.full = !last || last->w != o.pw || last->h != o.ph;
             if (!o.full) {
-                while (o.y0 < o.ph && std::memcmp(&last[o.y0 * stride], &o.px[o.y0 * stride], stride) == 0) ++o.y0;
+                while (o.y0 < o.ph && std::memcmp(&last->px[o.y0 * stride], &o.px[o.y0 * stride], stride) == 0) ++o.y0;
                 if (o.y0 == o.ph) continue;
-                while (o.y1 > o.y0 && std::memcmp(&last[o.y1 * stride], &o.px[o.y1 * stride], stride) == 0) --o.y1;
+                while (o.y1 > o.y0 && std::memcmp(&last->px[o.y1 * stride], &o.px[o.y1 * stride], stride) == 0) --o.y1;
             }
             bool ok = o.full ? compositor_.present_bgra_frame(kIdBase | o.wid, o.pw, o.ph, o.pw * 4, o.px.data())
                              : compositor_.present_bgra_frame(kIdBase | o.wid, o.pw, o.ph, o.pw * 4, o.px.data(),
@@ -1347,12 +1352,12 @@ void WindowStreamer::capture_loop() {
                     if (gn > 30) { w->second.zoom_x = static_cast<int>(gx / gn); w->second.zoom_y = static_cast<int>(gy / gn); }
                 }
             }
+            auto frame = std::make_shared<const Frame>(Frame{o.pw, o.ph, std::move(o.px)});
             {
                 std::lock_guard<std::mutex> lk(frame_mu_);
-                Frame& fr = frames_by_win_[o.wid];
-                fr.w = o.pw; fr.h = o.ph; fr.px = o.px;
+                frames_by_win_[o.wid] = frame;
             }
-            last = std::move(o.px);
+            last = std::move(frame);
         }
 
         if (vnc) {
@@ -1483,10 +1488,9 @@ int WindowStreamer::hit_caption(uint64_t window_id, int x, int y) {
     if (close_to(g.zoom_x, g.zoom_y)) return compositor::kHitMaxButton;
     if (y < 0 || y >= 52 || x < 80) return 0;
 
-    std::lock_guard<std::mutex> lk(frame_mu_);
-    auto it = frames_by_win_.find(g.wid);
-    if (it == frames_by_win_.end()) return 0;
-    const Frame& f = it->second;
+    const auto frame = presented_frame(g.wid);
+    if (!frame) return 0;
+    const Frame& f = *frame;
     if (x >= f.w - 8 || y >= f.h) return 0;
 
     const uint8_t* c = &f.px[(static_cast<size_t>(y) * f.w + x) * 4];
