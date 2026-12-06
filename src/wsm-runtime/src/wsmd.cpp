@@ -780,6 +780,7 @@ int main() {
     wsm::runtime::GuestBridge guest_bridge(compositor, clipboard, audio);
     wsm::runtime::WindowStreamer streamer(compositor, wsm_root);
     std::mutex apps_mu;
+    std::mutex app_scan_mu;
     wsm::runtime::AppInstaller installer(wsm_root, runtime, streamer, apps, apps_mu);
 
     wsm::compositor::InputCallbacks input_cbs{};
@@ -880,6 +881,12 @@ int main() {
         }
         int64_t idle_since = 0;
         bool reached = false;
+        auto is_idle = [&](wsm::runtime::RtState state) {
+            return state == wsm::runtime::RtState::Running && reached && streamer.window_count() == 0 &&
+                   !installer.busy() && steady_ms() - streamer.last_activity_ms() > 3 * 60 * 1000 &&
+                   !fs::exists(wsm_root + "/runtime/config/no-autopause") &&
+                   ![&] { std::lock_guard<std::mutex> l(provision.mutex); return provision.running; }();
+        };
         while (g_running.load()) {
             for (int i = 0; i < 50 && g_running.load(); ++i) sleep_ms(100);
             if (!g_running.load()) break;
@@ -899,14 +906,16 @@ int main() {
                 }
             }
             int64_t now = steady_ms();
-            bool idle = st == wsm::runtime::RtState::Running && reached && streamer.window_count() == 0 &&
-                        !installer.busy() && now - streamer.last_activity_ms() > 3 * 60 * 1000 &&
-                        !fs::exists(wsm_root + "/runtime/config/no-autopause") &&
-                        ![&] { std::lock_guard<std::mutex> l(provision.mutex); return provision.running; }();
-            if (!idle) { idle_since = 0; continue; }
+            if (!is_idle(st)) { idle_since = 0; continue; }
             if (idle_since == 0) idle_since = now;
             if (now - idle_since > 3 * 60 * 1000) {
+                // Finish any ongoing app scan and avoid racing a launcher request before pausing.
+                std::unique_lock scan_lock(app_scan_mu, std::try_to_lock);
+                if (!scan_lock.owns_lock()) continue;
+                std::unique_lock apps_lock(apps_mu, std::try_to_lock);
+                if (!apps_lock.owns_lock()) continue;
                 idle_since = 0;
+                if (!is_idle(runtime.status().state)) continue;
                 const std::string pending = wsm_root + "/runtime/config/compact-pending";
                 static int compact_tries = 0;
                 if (fs::exists(pending) && ++compact_tries > 3) {
@@ -914,6 +923,7 @@ int main() {
                     fs::remove(pending, rec);
                 }
                 if (fs::exists(pending)) {
+                    apps_lock.unlock();  // Compaction can take minutes; don't hold up the API.
                     std::string qb;
                     bool zeroes = runtime.qmp("{\"execute\":\"query-block\"}", qb, 5000) &&
                                   (qb.find("\"detect_zeroes\": \"on\"") != std::string::npos ||
@@ -952,10 +962,14 @@ int main() {
                 !fs::exists(wsm_root + "/runtime/config/runtime-ready.json"))
                 continue;
             std::string out;
-            if (streamer.quick("for a in /Applications/*.app /Applications/*/*.app; do [ -L \"$a\" ] && continue; "
-                               "i=$(defaults read \"$a/Contents/Info\" CFBundleIdentifier 2>/dev/null) && echo \"APP|$i|$a\"; "
-                               "done 2>/dev/null; true", &out, 30000) != 0)
-                continue;
+            {
+                std::unique_lock scan_lock(app_scan_mu, std::try_to_lock);
+                if (!scan_lock.owns_lock() || runtime.status().state != wsm::runtime::RtState::Running) continue;
+                if (streamer.quick("for a in /Applications/*.app /Applications/*/*.app; do [ -L \"$a\" ] && continue; "
+                                   "i=$(defaults read \"$a/Contents/Info\" CFBundleIdentifier 2>/dev/null) && echo \"APP|$i|$a\"; "
+                                   "done 2>/dev/null; true", &out, 30000,
+                                   wsm::runtime::WindowStreamer::Activity::Background) != 0) continue;
+            }
             std::set<std::string> hidden;
             {
                 std::ifstream in(hidden_file);

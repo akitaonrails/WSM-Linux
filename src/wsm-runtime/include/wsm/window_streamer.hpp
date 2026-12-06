@@ -50,8 +50,10 @@ public:
     // Runs a shell command inside the runtime as the runtime user. Returns exit code.
     int guest_exec(const std::string& command, std::string* out = nullptr, uint32_t timeout_ms = 60000,
                    const std::function<void(const std::string&)>& on_line = {}) const;
-    // Runs a short command over the persistent shell session (fast path). Returns exit code.
-    int quick(const std::string& command, std::string* out = nullptr, uint32_t timeout_ms = 15000);
+    enum class Activity { Interactive, Background };
+    // Runs a short command over the persistent shell session. Background commands don't reset idle time.
+    int quick(const std::string& command, std::string* out = nullptr, uint32_t timeout_ms = 15000,
+              Activity activity = Activity::Interactive);
     // Copies a file into / out of the runtime user's home (remote paths relative to $HOME).
     bool copy_to_guest(const std::string& local, const std::string& remote_rel) const;
     bool copy_from_guest(const std::string& remote, const std::string& local) const;
@@ -66,7 +68,7 @@ public:
     void kick();
 
     bool watching() const noexcept { return watching_.load(); }
-    // Monotonic ms (steady_clock) of the last command, copy or input sent to the runtime.
+    // Monotonic ms (steady_clock) of the last interactive command, copy or input sent to the runtime.
     int64_t last_activity_ms() const noexcept { return last_activity_ms_.load(); }
     size_t window_count() const;
     std::string debug_json() const;

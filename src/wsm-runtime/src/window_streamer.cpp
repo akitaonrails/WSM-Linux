@@ -555,8 +555,9 @@ void WindowStreamer::kick() {
 
 // One SSH session kept open with a shell on the other end: commands run in milliseconds
 // instead of paying for a new SSH connection (~1 s) each time.
-int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t timeout_ms) {
-    last_activity_ms_.store(now_ms());
+int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t timeout_ms,
+                          Activity activity) {
+    if (activity == Activity::Interactive) last_activity_ms_.store(now_ms());
     std::lock_guard<std::mutex> lk(sh_mu_);
 
     auto reset_sh = [&]() {
@@ -596,7 +597,7 @@ int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t
             if (m != std::string::npos && buf.find('\n', m) != std::string::npos) {
                 int rc = std::atoi(buf.c_str() + m + 11);
                 if (out) *out = buf.substr(0, m);
-                last_activity_ms_.store(now_ms());
+                if (activity == Activity::Interactive) last_activity_ms_.store(now_ms());
                 return rc;
             }
             bool got_any = false;
