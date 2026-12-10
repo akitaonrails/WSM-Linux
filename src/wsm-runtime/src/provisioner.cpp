@@ -259,6 +259,18 @@ ProvPlan Provisioner::plan() const {
     return p;
 }
 
+std::string Provisioner::tool_error_line(const std::string& output) {
+    static const std::string kPrefix = "reims-ctl: ";
+    std::string found;
+    std::istringstream in(output);
+    for (std::string line; std::getline(in, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.compare(0, kPrefix.size(), kPrefix) == 0) found = line.substr(kPrefix.size());
+    }
+    if (found.size() > 300) found = found.substr(0, 300) + "...";
+    return found;
+}
+
 int Provisioner::reims(const std::string& args, std::string* out) const {
     RuntimeHost::ensure_reims_layout(root_);
     std::string util_bin = core::resolve_internal_bin("reims-util");
@@ -441,10 +453,15 @@ bool Provisioner::step_create_runtime() {
     core::compute_recommended_guest_resources(vcpus, ram_mb);
     uint32_t ram_gb = std::max(5u, ram_mb / 1024u);
 
+    std::string create_out;
     int rc = reims("create wsm-default --macos tahoe --offline --memory " + std::to_string(ram_gb) +
-                   "G --cpus " + std::to_string(vcpus) + " --ssh-port 2222 --network false");
+                   "G --cpus " + std::to_string(vcpus) + " --ssh-port 2222 --network false", &create_out);
     if (rc != 0) {
-        fail("macOS couldn't be prepared. Check the internet connection and free disk space, then try again.");
+        // Name the tool's own reason when it gave one; the network/disk hint only fits when it did not.
+        const std::string why = tool_error_line(create_out);
+        fail(why.empty()
+                 ? "macOS couldn't be prepared. Check the internet connection and free disk space, then try again."
+                 : "macOS couldn't be prepared: " + why);
         return false;
     }
     // Keep reims-graphics-pci 100% headless on Linux Vulkan even during Recovery setup

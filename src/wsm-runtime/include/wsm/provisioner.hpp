@@ -44,6 +44,9 @@ public:
     // at its next wait. Returns false if the worker did not stop within timeout_ms.
     bool cancel(uint32_t timeout_ms = 30000);
     bool repair_first_boot(const std::string& vm, int ssh_port, std::string& err);
+    // The last "reims-ctl: <reason>" line of a failed reims-ctl run, without the prefix and capped
+    // in length; empty when the output has no such line (e.g. it only holds progress lines).
+    static std::string tool_error_line(const std::string& output);
 
 private:
     void run();

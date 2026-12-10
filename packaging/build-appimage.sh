@@ -107,14 +107,20 @@ cp -rf "$ROOT/runtime/reims-ctl/ambrosia/"* "$APPDIR/usr/share/wsml/reims-ctl/am
 cp -rf "$ROOT/runtime/reims-ctl/prebuilt/"* "$APPDIR/usr/share/wsml/reims-ctl/prebuilt/" 2>/dev/null || true
 
 # Bundle self-contained QEMU leaf libraries as fallback (never host GPU/Wayland/GTK/PipeWire/glibc!)
-LEAF_REGEX='^lib(capstone|slirp|fdt|rutabaga_gfx_ffi|virglrenderer|gfxstream_backend|aemu-|spice-server|cacard|usbredirparser|iscsi|nfs|vdeplug|brlapi|sndio|leancrypto|uring|aio|daxctl|ndctl|cbor|xdp|bpf|snappy|lzo2|rdmacm|ibverbs)'
-while read -r soname _ arrow libpath _; do
-    [[ "$arrow" == "=>" && -f "$libpath" ]] || continue
-    if [[ "$soname" =~ $LEAF_REGEX ]]; then
-        cp -Lf "$libpath" "$APPDIR/usr/lib/$soname"
-        strip --strip-unneeded "$APPDIR/usr/lib/$soname" 2>/dev/null || true
-    fi
-done < <(ldd "$APPDIR/usr/share/wsml/reims-ctl/qemu/current/bin/qemu-system-x86_64")
+# bz2 and jpeg are here because their sonames differ between distros (Arch: libbz2.so.1.0, Fedora 45: libbz2.so.1).
+LEAF_REGEX='^lib(bz2|jpeg|capstone|slirp|fdt|rutabaga_gfx_ffi|virglrenderer|gfxstream_backend|aemu-|spice-server|cacard|usbredirparser|iscsi|nfs|vdeplug|brlapi|sndio|leancrypto|uring|aio|daxctl|ndctl|cbor|xdp|bpf|snappy|lzo2|rdmacm|ibverbs)'
+QEMU_STAGED="$APPDIR/usr/share/wsml/reims-ctl/qemu/current/bin"
+for qb in qemu-system-x86_64 qemu-system-aarch64 qemu-img; do
+    [[ -x "$QEMU_STAGED/$qb" ]] || continue
+    # ldd prints "soname => /path/to/lib (0xADDR)"
+    while read -r soname arrow libpath _; do
+        [[ "$arrow" == "=>" && -f "$libpath" ]] || continue
+        if [[ "$soname" =~ $LEAF_REGEX ]]; then
+            cp -Lf "$libpath" "$APPDIR/usr/lib/$soname"
+            strip --strip-unneeded "$APPDIR/usr/lib/$soname" 2>/dev/null || true
+        fi
+    done < <(ldd "$QEMU_STAGED/$qb")
+done
 
 # Copy open-source license notices
 [[ -f "$ROOT/LICENSE" ]] && cp -f "$ROOT/LICENSE" "$APPDIR/usr/share/wsml/licenses/WSML-LICENSE"

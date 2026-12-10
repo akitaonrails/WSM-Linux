@@ -4,6 +4,7 @@
 #include "wsm/host_probe.hpp"
 #include "wsm/paths.hpp"
 #include "wsm/protocol.hpp"
+#include "wsm/provisioner.hpp"
 #include "wsm/qmp_unix.hpp"
 #include "wsm/services.hpp"
 #include "wsm/shell_integration.hpp"
@@ -490,6 +491,23 @@ int main() {
         fs::remove_all(sb);
     }
 
-    std::cout << "[test] ALL 11 LINUX CORE & INTEGRATION TESTS PASSED!\n";
+    std::cout << "[test] 12. Setup failure reason: the tool's own error line, not a guess...\n";
+    {
+        using wsm::runtime::Provisioner;
+        const std::string lib_err =
+            "wsm-default: downloading macOS Tahoe 26.7.3 (25G342): 100% of 18.4 GB\n"
+            "wsm-default: creating the disk\n"
+            "reims-ctl: qemu-img failed: /x/qemu-img: error while loading shared libraries: libbz2.so.1.0: cannot open shared object file\n";
+        WSM_CHECK(Provisioner::tool_error_line(lib_err) ==
+                  "qemu-img failed: /x/qemu-img: error while loading shared libraries: libbz2.so.1.0: cannot open shared object file");
+        // Progress lines only (e.g. the connection dropped): no reason, so the caller keeps its generic hint.
+        WSM_CHECK(Provisioner::tool_error_line("wsm-default: downloading macOS: 48% of 18.4 GB\n").empty());
+        WSM_CHECK(Provisioner::tool_error_line("").empty());
+        // The last error line wins, and CRLF endings and very long lines are handled.
+        WSM_CHECK(Provisioner::tool_error_line("reims-ctl: first\r\nreims-ctl: second\r\n") == "second");
+        WSM_CHECK(Provisioner::tool_error_line("reims-ctl: " + std::string(500, 'a')).size() == 303);
+    }
+
+    std::cout << "[test] ALL 12 LINUX CORE & INTEGRATION TESTS PASSED!\n";
     return 0;
 }
