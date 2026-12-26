@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -49,6 +50,17 @@ uint32_t vk_to_mac_keycode(uint32_t vk_or_evdev) noexcept;
 // When swap_ctrl_cmd is true (default), Left/Right Ctrl map to macOS Command (meta_l/meta_r)
 // and Super/Meta maps to Control, avoiding conflicts with Hyprland Super keybindings.
 std::string evdev_to_qcode(uint32_t evdev_key, bool swap_ctrl_cmd = true);
+
+// Tracks focused window and currently held Linux evdev keys so modifiers stay in sync
+// and held keys are cleanly released on focus loss, window destruction or seat changes.
+struct KeyboardState {
+    uint64_t focused_wid = 0;
+    std::vector<uint32_t> pressed_keys;
+
+    uint32_t modifiers_mask() const noexcept;
+    std::optional<proto::InputKeyEvent> handle_key(uint32_t evdev_key, uint32_t state);
+    std::vector<proto::InputKeyEvent> release_all(bool clear_focus = true);
+};
 
 class RootlessCompositor {
 public:

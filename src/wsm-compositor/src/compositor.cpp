@@ -234,6 +234,69 @@ std::string evdev_to_qcode(uint32_t key, bool swap_ctrl_cmd) {
     }
 }
 
+uint32_t KeyboardState::modifiers_mask() const noexcept {
+    uint32_t mask = 0;
+    for (uint32_t key : pressed_keys) {
+        if (key == KEY_LEFTSHIFT || key == KEY_RIGHTSHIFT) mask |= (1u << 0);
+        else if (key == KEY_LEFTCTRL || key == KEY_RIGHTCTRL) mask |= (1u << 1);
+        else if (key == KEY_LEFTALT || key == KEY_RIGHTALT) mask |= (1u << 2);
+        else if (key == KEY_LEFTMETA || key == KEY_RIGHTMETA) mask |= (1u << 3);
+    }
+    return mask;
+}
+
+std::optional<proto::InputKeyEvent> KeyboardState::handle_key(uint32_t evdev_key, uint32_t state) {
+    if (focused_wid == 0) return std::nullopt;
+
+    const bool down = (state != WL_KEYBOARD_KEY_STATE_RELEASED);
+    const bool repeat = (state == 2 /*WL_KEYBOARD_KEY_STATE_REPEATED*/);
+
+    if (down) {
+        if (std::find(pressed_keys.begin(), pressed_keys.end(), evdev_key) == pressed_keys.end()) {
+            pressed_keys.push_back(evdev_key);
+        }
+    } else {
+        pressed_keys.erase(
+            std::remove(pressed_keys.begin(), pressed_keys.end(), evdev_key),
+            pressed_keys.end());
+    }
+
+    proto::InputKeyEvent ev{};
+    ev.window_id = focused_wid;
+    ev.vk_code = kLinuxEvdevKeyMask | (evdev_key & 0xFFFFu);
+    ev.mac_keycode = evdev_to_mac_keycode(evdev_key);
+    ev.modifiers = modifiers_mask();
+    ev.pressed = down ? 1 : 0;
+    ev.repeat = repeat ? 1 : 0;
+    return ev;
+}
+
+std::vector<proto::InputKeyEvent> KeyboardState::release_all(bool clear_focus) {
+    std::vector<proto::InputKeyEvent> events;
+    const uint64_t wid = focused_wid;
+    if (wid != 0 && !pressed_keys.empty()) {
+        events.reserve(pressed_keys.size());
+        while (!pressed_keys.empty()) {
+            const uint32_t key = pressed_keys.back();
+            pressed_keys.pop_back();
+            proto::InputKeyEvent ev{};
+            ev.window_id = wid;
+            ev.vk_code = kLinuxEvdevKeyMask | (key & 0xFFFFu);
+            ev.mac_keycode = evdev_to_mac_keycode(key);
+            ev.modifiers = modifiers_mask();
+            ev.pressed = 0;
+            ev.repeat = 0;
+            events.push_back(ev);
+        }
+    } else {
+        pressed_keys.clear();
+    }
+    if (clear_focus) {
+        focused_wid = 0;
+    }
+    return events;
+}
+
 struct RootlessCompositor::Impl {
     struct WindowEntry {
         Impl* owner = nullptr;
@@ -315,10 +378,16 @@ struct RootlessCompositor::Impl {
 
     // Seat input tracking
     uint64_t pointer_wid = 0;
-    uint64_t keyboard_wid = 0;
     int32_t pointer_x = 0;
     int32_t pointer_y = 0;
-    uint32_t modifiers_mask = 0; // bit0=Shift, bit1=Ctrl, bit2=Alt, bit3=Super
+    KeyboardState kbd_state;
+
+    void emit_key_events(const std::vector<proto::InputKeyEvent>& events) {
+        if (!callbacks.on_key) return;
+        for (const auto& ev : events) {
+            callbacks.on_key(ev);
+        }
+    }
     bool pending_caption_drag = false;
     uint32_t caption_drag_serial = 0;
     int32_t caption_drag_start_x = 0;
@@ -847,7 +916,7 @@ struct RootlessCompositor::Impl {
                     rel.y = self->caption_drag_start_y;
                     rel.button = 0;
                     rel.pressed = 0;
-                    rel.modifiers = self->modifiers_mask;
+                    rel.modifiers = self->kbd_state.modifiers_mask();
                     self->callbacks.on_mouse_button(rel);
                 }
                 std::lock_guard<std::recursive_mutex> lk(self->mutex);
@@ -864,7 +933,7 @@ struct RootlessCompositor::Impl {
             ev.window_id = self->pointer_wid;
             ev.x = x;
             ev.y = y;
-            ev.modifiers = self->modifiers_mask;
+            ev.modifiers = self->kbd_state.modifiers_mask();
             self->callbacks.on_mouse_move(ev);
         }
     }
@@ -923,7 +992,7 @@ struct RootlessCompositor::Impl {
             ev.button = btn;
             ev.pressed = pressed ? 1 : 0;
             ev.clicks = 1;
-            ev.modifiers = self->modifiers_mask;
+            ev.modifiers = self->kbd_state.modifiers_mask();
             self->callbacks.on_mouse_button(ev);
         }
     }
@@ -943,7 +1012,7 @@ struct RootlessCompositor::Impl {
         } else {
             ev.delta_x = static_cast<float>(-v / 15.0);
         }
-        ev.modifiers = self->modifiers_mask;
+        ev.modifiers = self->kbd_state.modifiers_mask();
         self->callbacks.on_scroll(ev);
     }
 
@@ -972,39 +1041,30 @@ struct RootlessCompositor::Impl {
 
     static void on_kbd_enter(void* data, wl_keyboard*, uint32_t, wl_surface* surf, wl_array*) {
         auto* self = static_cast<Impl*>(data);
-        std::lock_guard<std::recursive_mutex> lk(self->mutex);
-        auto it = self->surface_to_id.find(surf);
-        self->keyboard_wid = (it != self->surface_to_id.end()) ? it->second : 0;
+        uint64_t new_wid = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lk(self->mutex);
+            auto it = self->surface_to_id.find(surf);
+            new_wid = (it != self->surface_to_id.end()) ? it->second : 0;
+        }
+        std::vector<proto::InputKeyEvent> released;
+        if (self->kbd_state.focused_wid != new_wid) {
+            released = self->kbd_state.release_all(true);
+            self->kbd_state.focused_wid = new_wid;
+        }
+        self->emit_key_events(released);
     }
 
     static void on_kbd_leave(void* data, wl_keyboard*, uint32_t, wl_surface*) {
         auto* self = static_cast<Impl*>(data);
-        self->keyboard_wid = 0;
-        self->modifiers_mask = 0;
+        auto released = self->kbd_state.release_all(true);
+        self->emit_key_events(released);
     }
 
     static void on_kbd_key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
         auto* self = static_cast<Impl*>(data);
-        bool down = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
-        uint32_t mod_bit = 0;
-        if (key == KEY_LEFTSHIFT || key == KEY_RIGHTSHIFT) mod_bit = 1u << 0;
-        else if (key == KEY_LEFTCTRL || key == KEY_RIGHTCTRL) mod_bit = 1u << 1;
-        else if (key == KEY_LEFTALT || key == KEY_RIGHTALT) mod_bit = 1u << 2;
-        else if (key == KEY_LEFTMETA || key == KEY_RIGHTMETA) mod_bit = 1u << 3;
-        if (mod_bit) {
-            if (down) self->modifiers_mask |= mod_bit;
-            else self->modifiers_mask &= ~mod_bit;
-        }
-
-        if (self->keyboard_wid != 0 && self->callbacks.on_key) {
-            proto::InputKeyEvent ev{};
-            ev.window_id = self->keyboard_wid;
-            ev.vk_code = kLinuxEvdevKeyMask | (key & 0xFFFFu);
-            ev.mac_keycode = evdev_to_mac_keycode(key);
-            ev.modifiers = self->modifiers_mask;
-            ev.pressed = down ? 1 : 0;
-            ev.repeat = (state == 2 /*WL_KEYBOARD_KEY_STATE_REPEATED*/) ? 1 : 0;
-            self->callbacks.on_key(ev);
+        if (auto ev = self->kbd_state.handle_key(key, state); ev && self->callbacks.on_key) {
+            self->callbacks.on_key(*ev);
         }
     }
 
@@ -1028,6 +1088,8 @@ struct RootlessCompositor::Impl {
             self->keyboard = wl_seat_get_keyboard(seat);
             wl_keyboard_add_listener(self->keyboard, &kKeyboardListener, self);
         } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && self->keyboard) {
+            auto released = self->kbd_state.release_all(true);
+            self->emit_key_events(released);
             wl_keyboard_destroy(self->keyboard);
             self->keyboard = nullptr;
         }
@@ -1202,15 +1264,21 @@ struct RootlessCompositor::Impl {
     }
 
     void handle_destroy(uint64_t wid) {
-        std::lock_guard<std::recursive_mutex> lk(mutex);
-        auto it = windows.find(wid);
-        if (it == windows.end()) return;
-        if (pointer_wid == wid) pointer_wid = 0;
-        if (keyboard_wid == wid) keyboard_wid = 0;
-        destroy_entry_vulkan(*it->second);
-        destroy_entry_wayland(*it->second);
-        windows.erase(it);
-        if (display) wl_display_flush(display);
+        std::vector<proto::InputKeyEvent> released;
+        {
+            std::lock_guard<std::recursive_mutex> lk(mutex);
+            auto it = windows.find(wid);
+            if (it == windows.end()) return;
+            if (pointer_wid == wid) pointer_wid = 0;
+            if (kbd_state.focused_wid == wid) {
+                released = kbd_state.release_all(true);
+            }
+            destroy_entry_vulkan(*it->second);
+            destroy_entry_wayland(*it->second);
+            windows.erase(it);
+            if (display) wl_display_flush(display);
+        }
+        emit_key_events(released);
     }
 
     void handle_set_identity(uint64_t wid, const std::string& app_id, const std::string& icon_path) {
