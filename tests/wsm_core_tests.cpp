@@ -120,6 +120,40 @@ int main() {
     WSM_CHECK(wsm::compositor::vk_to_mac_keycode(wsm::compositor::kLinuxEvdevKeyMask | KEY_A) == 0x00);
     WSM_CHECK(wsm::compositor::vk_to_mac_keycode(wsm::compositor::kLinuxEvdevKeyMask | KEY_ENTER) == 0x24);
     WSM_CHECK(wsm::compositor::vk_to_mac_keycode('A') == 0x00);
+    {
+        wsm::compositor::KeyboardState ks;
+        // Unfocused keys must not emit events or pollute pressed_keys.
+        WSM_CHECK(!ks.handle_key(KEY_A, 1).has_value());
+        WSM_CHECK(ks.pressed_keys.empty());
+
+        // Focus window 42, press Ctrl+W (Cmd+W), then lose focus / destroy window.
+        ks.focused_wid = 42;
+        auto ctrl_down = ks.handle_key(KEY_LEFTCTRL, 1);
+        WSM_CHECK(ctrl_down.has_value() && ctrl_down->pressed == 1 && ctrl_down->modifiers == (1u << 1));
+        auto w_down = ks.handle_key(KEY_W, 1);
+        WSM_CHECK(w_down.has_value() && w_down->pressed == 1 && w_down->modifiers == (1u << 1));
+
+        // Wayland v10+ key repeat (state == 2) must keep pressed == 1 and not duplicate tracking.
+        auto w_rep = ks.handle_key(KEY_W, 2);
+        WSM_CHECK(w_rep.has_value() && w_rep->pressed == 1 && w_rep->repeat == 1);
+        WSM_CHECK(ks.pressed_keys.size() == 2);
+
+        // Focus loss releases held keys in LIFO order (W first, then Ctrl) and clears focus.
+        auto rel = ks.release_all(true);
+        WSM_CHECK(rel.size() == 2);
+        WSM_CHECK(rel[0].window_id == 42 && rel[0].vk_code == (wsm::compositor::kLinuxEvdevKeyMask | KEY_W) && rel[0].pressed == 0 && rel[0].modifiers == (1u << 1));
+        WSM_CHECK(rel[1].window_id == 42 && rel[1].vk_code == (wsm::compositor::kLinuxEvdevKeyMask | KEY_LEFTCTRL) && rel[1].pressed == 0 && rel[1].modifiers == 0);
+        WSM_CHECK(ks.focused_wid == 0 && ks.pressed_keys.empty() && ks.modifiers_mask() == 0);
+        WSM_CHECK(ks.release_all(true).empty());
+
+        // Left + Right Shift: releasing one must keep Shift active while the other is held.
+        ks.focused_wid = 99;
+        WSM_CHECK(ks.handle_key(KEY_LEFTSHIFT, 1)->modifiers == (1u << 0));
+        WSM_CHECK(ks.handle_key(KEY_RIGHTSHIFT, 1)->modifiers == (1u << 0));
+        WSM_CHECK(ks.handle_key(KEY_RIGHTSHIFT, 0)->modifiers == (1u << 0));
+        WSM_CHECK(ks.handle_key(KEY_LEFTSHIFT, 0)->modifiers == 0);
+        WSM_CHECK(ks.pressed_keys.empty());
+    }
 
     std::cout << "[test] 7. End-to-end GuestBridge -> Wayland + Vulkan RootlessCompositor TCP loopback...\n";
     {
